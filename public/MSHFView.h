@@ -6,9 +6,6 @@
 
 #ifdef THEOS_PACKAGE_INSTALL_PREFIX
 #define MSHFPrefsFile                                             \
-  @"/var/jb/var/mobile/Library/Preferences/com.ryannair05.mitsuhaforever.plist"
-#else
-#define MSHFPrefsFile                                             \
   @"/var/mobile/Library/Preferences/com.ryannair05.mitsuhaforever.plist"
 #endif
 
