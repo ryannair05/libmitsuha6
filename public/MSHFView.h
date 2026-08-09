@@ -1,71 +1,86 @@
 #import <UIKit/UIKit.h>
-#import <objc/runtime.h>
-#import "MSHFAudioSource.h"
-#import "MSHFAudioProcessingDelegate.h"
-#import "MSHFAudioProcessing.h"
 
-#ifdef THEOS_PACKAGE_INSTALL_PREFIX
-#define MSHFPrefsFile                                             \
-  @"/var/jb/var/mobile/Library/Preferences/com.ryannair05.mitsuhaforever.plist"
-#else
-#define MSHFPrefsFile                                             \
-  @"/var/mobile/Library/Preferences/com.ryannair05.mitsuhaforever.plist"
-#endif
+NS_ASSUME_NONNULL_BEGIN
 
-@interface MSHFView : UIView <MSHFAudioDelegate, MSHFAudioProcessingDelegate> {
-  long long silentSince;
-  bool MSHFHidden;
-}
+typedef NS_ENUM(NSUInteger, MSHFAudioFeatureMode) {
+    /// Signed fixed-position samples suited to line and waveform rendering.
+    MSHFAudioFeatureModeWaveform = 0,
+    /// Normalized logarithmic frequency bands covering the full feature range.
+    MSHFAudioFeatureModeSpectrum = 1,
+};
 
-@property(nonatomic, assign) BOOL disableBatterySaver;
-@property(nonatomic, assign) NSInteger numberOfPoints;
+/**
+ Base class for a feature-driven Mitsuha renderer.
 
-@property(nonatomic, assign) float gain;
-@property(nonatomic, assign) float limiter;
+ The visualization exclusively owns its layer tree. Hosts must not attach
+ external sublayers or animations to the backing layer. Configure and control
+ instances on the main thread.
+ */
+@interface MSHFView : UIView
 
-@property(nonatomic, assign) CGFloat waveOffset;
-@property(nonatomic, assign) CGFloat sensitivity;
+/// Selects the feature array that drives the view. Changes apply live on main.
+@property(nonatomic) MSHFAudioFeatureMode audioFeatureMode;
+/// Requested feature/presentation cadence in hertz, clamped to 5...60.
+@property(nonatomic) NSInteger preferredFramesPerSecond;
+/**
+ Keeps source discovery warm for ten seconds after the last view stops.
 
-@property(nonatomic, strong) CADisplayLink *displayLink;
-@property(nonatomic, assign) CGPoint *points;
+ PCM copying, analysis, and delivery remain disabled during the grace period.
+ Changes apply to the next subscription update.
+ */
+@property(nonatomic) BOOL keepsAudioCaptureWarm;
 
-@property(nonatomic, assign) BOOL siriEnabled;
+/// Number of visual control points, clamped to 4...32. Changes apply live.
+@property(nonatomic) NSInteger numberOfPoints;
+/// Finite appearance multiplier applied to normalized server features.
+@property(nonatomic) float gain;
+/// Absolute point-output clamp; a nonpositive value disables it.
+@property(nonatomic) float limiter;
+/// Baseline Y coordinate in view-local points. Changes reset motion/history.
+@property(nonatomic) CGFloat waveOffset;
+/// Secondary finite appearance multiplier retained for compatibility.
+@property(nonatomic) CGFloat sensitivity;
+/// Enables 0/250/500 ms three-color trails; changing it recreates layers.
+@property(nonatomic) BOOL siriEnabled;
 
-@property(nonatomic, assign) CGColorRef waveColor;
-@property(nonatomic, assign) CGColorRef subwaveColor;
-@property(nonatomic, assign) CGColorRef subSubwaveColor;
+/// Primary renderer color. The view retains the Core Graphics color.
+@property(nonatomic, nullable) CGColorRef waveColor;
+/// Secondary renderer color. The view retains the Core Graphics color.
+@property(nonatomic, nullable) CGColorRef subwaveColor;
+/// Tertiary renderer color. The view retains the Core Graphics color.
+@property(nonatomic, nullable) CGColorRef subSubwaveColor;
 
-@property(nonatomic, retain) MSHFAudioSource *audioSource;
+/** Creates a renderer in the supplied view-local rectangle. */
+- (instancetype)initWithFrame:(CGRect)frame;
 
-@property(nonatomic, retain) MSHFAudioProcessing *audioProcessing;
+/**
+ Starts receiving feature frames while the view is attached to a window.
 
+ Repeated calls have no additional effect. Registration is deferred until the
+ view has a window.
+
+ - Important: Call from the main thread.
+ - SeeAlso: ``stop``
+ */
+- (void)start;
+/**
+ Immediately unregisters and fades the current presentation to hidden.
+
+ Repeated calls have no additional effect.
+
+ - Important: Call from the main thread.
+ - SeeAlso: ``start``
+ */
+- (void)stop;
+
+/** Updates two colors live without resetting geometry motion. */
 - (void)updateWaveColor:(CGColorRef)waveColor
            subwaveColor:(CGColorRef)subwaveColor;
-
+/** Updates all three history colors live without resetting geometry motion. */
 - (void)updateWaveColor:(CGColorRef)waveColor
            subwaveColor:(CGColorRef)subwaveColor
         subSubwaveColor:(CGColorRef)subSubwaveColor;
 
-- (void)start;
-- (void)stop;
-
-- (void)configureDisplayLink;
-
-- (void)initializeWaveLayers;
-- (void)resetWaveLayers;
-- (void)redraw;
-
-- (void)updateBuffer:(float *)bufferData withLength:(int)length;
-
-- (void)setSampleData:(float *)data length:(int)length;
-
-- (instancetype)initWithFrame:(CGRect)frame;
-- (instancetype)initWithFrame:(CGRect)frame
-                  audioSource:(MSHFAudioSource *)audioSource;
-
 @end
 
-@interface SBMediaController
-+ (id)sharedInstance;
-- (BOOL)isPlaying; 
-@end
+NS_ASSUME_NONNULL_END

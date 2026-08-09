@@ -32,21 +32,37 @@ private func colorFromPropertyList(value: String) -> CGColor? {
     return CGColor(red: red, green: green, blue: blue, alpha: alpha)
 }
 
-@objc (MSHFConfig) final public class MSHFConfig: NSObject {
+/// Loads preferences and creates one configured Mitsuha renderer.
+///
+/// Create and use configurations on the main thread. Settings documented as
+/// live are applied by ``reload()``; style-specific geometry requires creating
+/// a new view with ``initializeView(withFrame:)``.
+@objc(MSHFConfig) final public class MSHFConfig: NSObject {
 
-    @objc private var enabled = false
-    @objc private var style = 0
-    @objc private var colorMode = 0
-    @objc private var waveOffset: CGFloat = 0.0
-    @objc private var waveOffsetOffset: CGFloat = 0.0
-    @objc private var view: MSHFView?
+    private static let preferencesDomain = "com.ryannair05.mitsuhasix"
+
+    /// Whether the selected application configuration is enabled.
+    @objc public private(set) var enabled = false
+    /// Renderer identifier: 0 Jello, 1 Bar, 2 Line, 3 Dot, or 4 Siri.
+    @objc public private(set) var style = 0
+    /// Color mode: 0 artwork, 1 RGB, or 2 fixed color.
+    @objc public private(set) var colorMode = 0
+    /// Configured baseline Y coordinate in view-local points.
+    @objc public private(set) var waveOffset: CGFloat = 0.0
+    /// Additional baseline adjustment in points, applied during configuration.
+    @objc public var waveOffsetOffset: CGFloat = 0.0
+    /// The most recently created view, retained by this configuration.
+    @objc public private(set) var view: MSHFView?
     private var application: String?
     private var dynamicColorAlpha: CGFloat = 0.7
     private var waveColor: CGColor?
     private var calculatedColor: CGColor?
     private var prefs: [String: Any]
 
-    @objc init(dictionary dict: [String: Any]) {
+    /// Creates a configuration from trusted local property-list values.
+    ///
+    /// - Parameter dict: Property-list keys and values for one renderer.
+    @objc public init(dictionary dict: [String: Any]) {
         prefs = dict
         if let app = prefs["application"] as? String {
             application = app
@@ -55,13 +71,21 @@ private func colorFromPropertyList(value: String) -> CGColor? {
         setDictionary()
     }
 
-    @objc init(appName name: String) {
+    /// Loads keys beginning with `MSHF<Application>` from the preference domain.
+    ///
+    /// - Parameter name: Application suffix used to select keys.
+    @objc public init(appName name: String) {
         application = name
         prefs = [:]
         super.init()
         parseConfig()
     }
 
+    /// Creates and retains the renderer selected by ``style``.
+    ///
+    /// - Parameter frame: The view-local rendering rectangle in points.
+    /// - Returns: A configured renderer view.
+    /// - Important: Call this method on the main thread.
     @objc public func initializeView(withFrame frame: CGRect) -> MSHFView? {
         let barSpacing = prefs["barSpacing"] as? CGFloat ?? 5
         let barCornerRadius = prefs["barCornerRadius"] as? CGFloat ?? 0
@@ -86,10 +110,12 @@ private func colorFromPropertyList(value: String) -> CGColor? {
     }
 
     private func configureView() {
-        let view = view.unsafelyUnwrapped
+        guard let view else {
+            return
+        }
 
-        let fps = prefs["fps"] as? Float ?? 24
-        view.displayLink!.preferredFrameRateRange = CAFrameRateRange(minimum: fps/2, maximum: fps, preferred: 0)
+        let fps = prefs["fps"] as? Int ?? Int(prefs["fps"] as? Float ?? 24)
+        view.preferredFramesPerSecond = min(max(fps, 5), 60)
         if let numberOfPoints = prefs["numberOfPoints"] as? Int {
             view.numberOfPoints = numberOfPoints
         }
@@ -104,20 +130,22 @@ private func colorFromPropertyList(value: String) -> CGColor? {
             view.sensitivity = gain
         }
         if let enableFFT = prefs["enableFFT"] as? Bool {
-            view.audioProcessing?.fft = enableFFT
+            view.audioFeatureMode = enableFFT ? .spectrum : .waveform
         }
-        if let disableBatterySaver = prefs["disableBatterySaver"] as? Bool {
-            view.disableBatterySaver = disableBatterySaver
+        if let keepsAudioCaptureWarm = prefs["keepsAudioCaptureWarm"] as? Bool {
+            view.keepsAudioCaptureWarm = keepsAudioCaptureWarm
         }
 
         view.siriEnabled = colorMode == 1
 
         if let waveColor, colorMode == 2 {
             view.updateWave(waveColor, subwaveColor: waveColor)
-        } else if colorMode == 1 {
+        } else if colorMode == 1, let waveColor {
             view.updateWave(waveColor, subwaveColor: waveColor, subSubwaveColor: waveColor)
         } else if let calculatedColor {
             view.updateWave(calculatedColor, subwaveColor: calculatedColor)
+        } else if let waveColor {
+            view.updateWave(waveColor, subwaveColor: waveColor)
         }
     }
 
@@ -135,6 +163,11 @@ private func colorFromPropertyList(value: String) -> CGColor? {
         return CGColor(red: data[0] / 255.0, green: data[1] / 255.0, blue: data[2] / 255.0, alpha: alpha)
     }
 
+    /// Updates the current view from artwork or restores configured colors.
+    ///
+    /// - Parameter image: Artwork used for average-color mode, or `nil` to
+    ///   restore the configured fixed/RGB colors.
+    /// - Important: Call this method on the main thread.
     @objc public func colorizeView(_ image: UIImage?) {
         guard let view else {
             return
@@ -147,9 +180,10 @@ private func colorFromPropertyList(value: String) -> CGColor? {
 
             view.updateWave(color, subwaveColor: scolor, subSubwaveColor: sscolor)
         } else if let image, colorMode == 0 {
-            calculatedColor = getAverageColor(from: image, withAlpha: dynamicColorAlpha)
-            view.updateWave(calculatedColor, subwaveColor: calculatedColor)
-        } else {
+            let color = getAverageColor(from: image, withAlpha: dynamicColorAlpha)
+            calculatedColor = color
+            view.updateWave(color, subwaveColor: color)
+        } else if let waveColor {
             view.updateWave(waveColor, subwaveColor: waveColor)
         }
     }
@@ -175,40 +209,47 @@ private func colorFromPropertyList(value: String) -> CGColor? {
             return
         }
 
-        if NSHomeDirectory() == "/var/mobile", let file = UserDefaults(suiteName: "com.ryannair05.mitsuhasix") {
-            let prefPrefix = "MSHF" + name
-            let dropCount = prefPrefix.count
+        let prefPrefix = "MSHF" + name
+        let dropCount = prefPrefix.count
 
-            for (key, value) in file.dictionaryRepresentation() where key.hasPrefix(prefPrefix) {
+        func mergePreferences<S: Sequence>(_ entries: S)
+        where S.Element == (key: String, value: Any) {
+            for (key, value) in entries {
+                guard key.hasPrefix(prefPrefix), key.count > dropCount else {
+                    continue
+                }
+
                 let removedKey = key.dropFirst(dropCount)
                 let lowerCaseKey = removedKey.prefix(1).lowercased() + removedKey.dropFirst()
-
                 prefs[lowerCaseKey] = value
             }
+        }
+
+        if NSHomeDirectory() == "/var/mobile",
+           let defaults = UserDefaults(suiteName: Self.preferencesDomain) {
+            mergePreferences(defaults.dictionaryRepresentation())
         } else {
-            let MSHFPrefsFile = "/var/jb/var/mobile/Library/Preferences/com.ryannair05.mitsuhasix.plist"
+            let MSHFPrefsFile = MSHFMitsuhaPreferencesPath()
 
-            if let file = NSDictionary(contentsOfFile: MSHFPrefsFile) {
-                let prefPrefix = "MSHF" + name
-                let dropCount = prefPrefix.count
-
-                for (key, value) in file {
-                    guard let key = key as? String, key.hasPrefix(prefPrefix) else {
-                        continue
-                    }
-
-                    let removedKey = key.dropFirst(dropCount)
-                    let lowerCaseKey = removedKey.prefix(1).lowercased() + removedKey.dropFirst()
-
-                    prefs[lowerCaseKey] = value
-                }
+            if let file = NSDictionary(contentsOfFile: MSHFPrefsFile) as? [String: Any] {
+                mergePreferences(file)
             }
         }
 
         setDictionary()
     }
 
-    @objc private func reload() {
+    /// Reloads preferences and applies settings supported as live updates.
+    ///
+    /// Repeated calls are safe. Calls made off main are forwarded to main, but
+    /// callers should use the main thread when ordering matters.
+    @objc public func reload() {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in
+                self?.reload()
+            }
+            return
+        }
         parseConfig()
         configureView()
     }

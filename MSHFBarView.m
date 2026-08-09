@@ -1,214 +1,124 @@
 #import "public/MSHFBarView.h"
+#import "MSHFViewInternal.h"
 
 @implementation MSHFBarView
 
-- (instancetype)initWithFrame:(CGRect)frame barSpacing:(CGFloat)spacing barCornerRadius:(CGFloat)cornerRadius {
+- (CFTimeInterval)mshf_motionDuration {
+    return 0.25;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame
+                    barSpacing:(CGFloat)spacing
+                barCornerRadius:(CGFloat)cornerRadius {
     self = [self initWithFrame:frame];
-    
     if (self) {
-        self.barSpacing = spacing;
-        self.barCornerRadius = cornerRadius;
+        _barSpacing = spacing;
+        _barCornerRadius = cornerRadius;
     }
-    
     return self;
 }
 
 - (void)initializeWaveLayers {
+    self.layer.sublayers = nil;
+    redBars = [CAShapeLayer layer];
+    redBars.fillColor = self.waveColor;
+    redBars.frame = self.bounds;
+    redBars.contentsScale = self.contentScaleFactor;
+    redBars.zPosition = 0;
+    [self.layer addSublayer:redBars];
+
     if (self.siriEnabled) {
-        redBars = [[CALayer alloc] init];
-        greenBars = [[CALayer alloc] init];
-        blueBars = [[CALayer alloc] init];
-        
-        [self.layer addSublayer:redBars];
-        [self.layer addSublayer:greenBars];
-        [self.layer addSublayer:blueBars];
-        
-        redBars.zPosition = 0;
+        greenBars = [CAShapeLayer layer];
+        blueBars = [CAShapeLayer layer];
+        greenBars.fillColor = self.subwaveColor;
+        blueBars.fillColor = self.subSubwaveColor;
+        greenBars.frame = self.bounds;
+        blueBars.frame = self.bounds;
+        greenBars.contentsScale = self.contentScaleFactor;
+        blueBars.contentsScale = self.contentScaleFactor;
         greenBars.zPosition = -1;
         blueBars.zPosition = -2;
-    }
-    [self resetWaveLayers];
-    [self configureDisplayLink];
-}
-
-- (void)setNumberOfPoints:(NSInteger)numberOfPoints {
-    [super setNumberOfPoints:numberOfPoints];
-    [self resetWaveLayers];
-}
-
-- (void)setBounds:(CGRect)bounds {
-    if (CGRectGetWidth(self.bounds) != CGRectGetWidth(bounds)) {
-        [super setBounds:bounds];
-        [self resetWaveLayers];
+        redBars.compositingFilter = @"screenBlendMode";
+        greenBars.compositingFilter = @"screenBlendMode";
+        blueBars.compositingFilter = @"screenBlendMode";
+        [self.layer addSublayer:greenBars];
+        [self.layer addSublayer:blueBars];
     } else {
-        [super setBounds:bounds];
+        redBars.compositingFilter = nil;
+        greenBars = nil;
+        blueBars = nil;
     }
+    [self resetWaveLayers];
 }
 
 - (void)resetWaveLayers {
-    if (self.points == NULL) {
-        return;
+    CGPathRef baseline = [self mshf_pathForPoints:self.points].CGPath;
+    redBars.frame = self.bounds;
+    redBars.path = baseline;
+    if (greenBars) {
+        greenBars.frame = self.bounds;
+        greenBars.path = baseline;
     }
-    CGFloat width = ((self.frame.size.width - self.barSpacing) /
-                     (CGFloat)self.numberOfPoints);
-    CGFloat barWidth = width - self.barSpacing;
-    if (width <= 0)
-        width = 1;
-    if (barWidth <= 0)
-        barWidth = 1;
-    
-    if (!self.siriEnabled) {
-        self.layer.sublayers = nil;
-        
-        for (int i = 0; i < self.numberOfPoints; i++) {
-            CALayer *layer = [[CALayer alloc] init];
-            layer.opaque = YES;
-            layer.cornerRadius = self.barCornerRadius;
-            layer.frame = CGRectMake(i * width + self.barSpacing, 0, barWidth,
-                                     self.frame.size.height);
-            if (self.waveColor) {
-                layer.backgroundColor = self.waveColor;
-            }
-            [self.layer addSublayer:layer];
-        }
-    } else {
-        redBars.sublayers = nil;
-        greenBars.sublayers = nil;
-        blueBars.sublayers = nil;
-        
-        for (int r = 0; r < self.numberOfPoints; r++) {
-            CALayer *layer = [[CALayer alloc] init];
-            layer.cornerRadius = self.barCornerRadius;
-            layer.frame = CGRectMake(r * width + self.barSpacing, 0, barWidth,
-                                     self.frame.size.height);
-            if (self.waveColor) {
-                layer.backgroundColor = self.waveColor;
-            }
-            [redBars addSublayer:layer];
-        }
-        
-        for (int g = 0; g < self.numberOfPoints; g++) {
-            CALayer *layer = [[CALayer alloc] init];
-            layer.cornerRadius = self.barCornerRadius;
-            layer.frame = CGRectMake(g * width + self.barSpacing, 0, barWidth,
-                                     self.frame.size.height);
-            if (self.subwaveColor) {
-                layer.backgroundColor = self.subwaveColor;
-            }
-            [greenBars addSublayer:layer];
-        }
-        
-        for (int b = 0; b < self.numberOfPoints; b++) {
-            CALayer *layer = [[CALayer alloc] init];
-            layer.cornerRadius = self.barCornerRadius;
-            layer.frame = CGRectMake(b * width + self.barSpacing, 0, barWidth,
-                                     self.frame.size.height);
-            if (self.subSubwaveColor) {
-                layer.backgroundColor = self.subSubwaveColor;
-            }
-            [blueBars addSublayer:layer];
-        }
+    if (blueBars) {
+        blueBars.frame = self.bounds;
+        blueBars.path = baseline;
     }
 }
 
-- (void)updateWaveColor:(CGColorRef)waveColor subwaveColor:(CGColorRef)subwaveColor {
-    CGColorRelease(self.waveColor);
-    self.waveColor = CGColorRetain(waveColor);
-    for (CALayer *layer in [self.layer sublayers]) {
-        layer.backgroundColor = waveColor;
-    }
+- (void)updateWaveColor:(CGColorRef)waveColor
+           subwaveColor:(CGColorRef)subwaveColor {
+    [super updateWaveColor:waveColor subwaveColor:subwaveColor];
+    redBars.fillColor = waveColor;
+    redBars.compositingFilter = nil;
+    greenBars.compositingFilter = nil;
+    blueBars.compositingFilter = nil;
 }
 
-- (void)updateWaveColor:(CGColorRef)waveColor subwaveColor:(CGColorRef)subwaveColor subSubwaveColor:(CGColorRef)subSubwaveColor {
-  if (!redBars) {
-    [self initializeWaveLayers];
-  }
-  CGColorRelease(self.waveColor);
-  CGColorRelease(self.subwaveColor);
-  CGColorRelease(self.subSubwaveColor);
-  
-  self.waveColor = CGColorRetain(waveColor);
-  self.subwaveColor = CGColorRetain(subwaveColor);
-  self.subSubwaveColor = CGColorRetain(subSubwaveColor);
+- (void)updateWaveColor:(CGColorRef)waveColor
+           subwaveColor:(CGColorRef)subwaveColor
+        subSubwaveColor:(CGColorRef)subSubwaveColor {
+    [super updateWaveColor:waveColor
+              subwaveColor:subwaveColor
+           subSubwaveColor:subSubwaveColor];
+    redBars.fillColor = waveColor;
+    greenBars.fillColor = subwaveColor;
+    blueBars.fillColor = subSubwaveColor;
+}
 
-  redBars.compositingFilter = @"screenBlendMode";
-  greenBars.compositingFilter = @"screenBlendMode";
-  blueBars.compositingFilter = @"screenBlendMode";
-  
-  for (CALayer *layer in [redBars sublayers]) {
-    layer.backgroundColor = waveColor;
-  }
-  for (CALayer *layer in [greenBars sublayers]) {
-    layer.backgroundColor = subwaveColor;
-  }
-  for (CALayer *layer in [blueBars sublayers]) {
-    layer.backgroundColor = subSubwaveColor;
-  }
+- (UIBezierPath *)mshf_pathForPoints:(const CGPoint *)points {
+    CGFloat step = (CGRectGetWidth(self.bounds) - self.barSpacing) /
+                   (CGFloat)self.numberOfPoints;
+    CGFloat barWidth = MAX(step - self.barSpacing, 1);
+    step = MAX(step, 1);
+    CGFloat viewHeight = CGRectGetHeight(self.bounds);
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    for (NSInteger index = 0; index < self.numberOfPoints; ++index) {
+        CGFloat y = isfinite(points[index].y) ? points[index].y : self.waveOffset;
+        CGFloat height = MAX(viewHeight - y, 1);
+        CGRect rectangle = CGRectMake(index * step + self.barSpacing, y,
+                                      barWidth, height);
+        CGFloat radius = MIN(MAX(self.barCornerRadius, 0),
+                             MIN(barWidth, height) / 2);
+        [path appendPath:[UIBezierPath bezierPathWithRoundedRect:rectangle
+                                                    cornerRadius:radius]];
+    }
+    return path;
 }
 
 - (void)redraw {
-    [super redraw];
-    
-    int pointCount = self.numberOfPoints;
-    
-    CGFloat width = ((self.frame.size.width - self.barSpacing) /
-                     (CGFloat)pointCount);
-    CGFloat barWidth = width - self.barSpacing;
-    if (width <= 0)
-        width = 1;
-    if (barWidth <= 0)
-        barWidth = 1;
-    
-    if (!self.siriEnabled) {
-        NSArray *sublayers = [self.layer sublayers];
-        for (int i = 0; i < pointCount; i++) {
-            CALayer *layer = sublayers[i];
-            CGFloat yPosition = self.points[i].y;
-            if (isnan(yPosition))
-                yPosition = 0;
-            CGFloat barHeight = self.frame.size.height - yPosition;
-            if (barHeight <= 0) barHeight = 1;
-            
-            layer.frame = CGRectMake(i * width + self.barSpacing, yPosition, barWidth, barHeight);
-        }
-    } else {
-        NSArray *redSublayers = [redBars sublayers];
-        for (int r = 0; r < pointCount; r++) {
-            CALayer *layer = redSublayers[r];
-            if (isnan(self.points[r].y)) {
-                self.points[r].y = 0;
-            }
-            
-            CGFloat barHeight = self.frame.size.height - self.points[r].y;
-            if (barHeight <= 0)
-                barHeight = 1;
-            
-            layer.frame = CGRectMake(r * width + self.barSpacing, self.points[r].y, barWidth, barHeight);
-        }
-        
-        NSArray *greenSublayers = [greenBars sublayers];
-        for (int g = 0; g < pointCount; g++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                CALayer *layer = greenSublayers[g];
-                CGFloat barHeight = self.frame.size.height - self.points[g].y;
-                if (barHeight <= 0)
-                    barHeight = 1;
-                
-                layer.frame = CGRectMake(g * width + self.barSpacing, self.points[g].y, barWidth, barHeight);
-            });
-        }
-        
-        NSArray *blueSublayers = [blueBars sublayers];
-        for (int b = 0; b < pointCount; b++) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                CALayer *layer = blueSublayers[b];
-                CGFloat barHeight = self.frame.size.height - self.points[b].y;
-                if (barHeight <= 0)
-                    barHeight = 1;
-                
-                layer.frame = CGRectMake(b * width + self.barSpacing, self.points[b].y, barWidth, barHeight);
-            });
-        }
+    [self mshf_setPath:[self mshf_pathForPoints:self.points].CGPath
+               forLayer:redBars
+           animationKey:@"mshf.path"];
+    if (self.siriEnabled) {
+        [self mshf_setPath:
+                  [self mshf_pathForPoints:[self mshf_pointsAtHistoryAge:0.25]].CGPath
+                   forLayer:greenBars
+               animationKey:@"mshf.path"];
+        [self mshf_setPath:
+                  [self mshf_pathForPoints:[self mshf_pointsAtHistoryAge:0.50]].CGPath
+                   forLayer:blueBars
+               animationKey:@"mshf.path"];
     }
 }
+
 @end

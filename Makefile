@@ -1,7 +1,12 @@
 FINALPACKAGE = 1
 
-export TARGET = iphone:17.0.2:15.0
-export ADDITIONAL_CFLAGS = -DTHEOS_LEAN_AND_MEAN -fobjc-arc -O3
+THEOS_DEVICE_IP = 192.168.1.177
+
+export TARGET = iphone:26.5:15.0
+# Swift 5 emits arm64e Objective-C class metadata without class_ro_t pointer
+# signing. Keep the Objective-C objects on the same ABI; mixing the two modes
+# produces a dylib that iOS 15's Objective-C runtime cannot map safely.
+export ADDITIONAL_CFLAGS = -DTHEOS_LEAN_AND_MEAN -fobjc-arc -O3 -fno-ptrauth-objc-class-ro
 
 ARCHS = arm64 arm64e
 

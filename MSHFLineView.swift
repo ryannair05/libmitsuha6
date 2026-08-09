@@ -1,17 +1,19 @@
 import UIKit
 
+/// Polyline renderer with optional timestamped 250/500 ms trailing lines.
 final public class MSHFLineView: MSHFView {
 
-    internal var lineThickness: CGFloat = 5.0 {
-        didSet(thickness) {
-            waveLayer.lineWidth = thickness
-            subwaveLayer?.lineWidth = thickness
-            subSubwaveLayer?.lineWidth = thickness
+    internal var lineThickness: CGFloat = 5 {
+        didSet {
+            waveLayer.lineWidth = lineThickness
+            subwaveLayer?.lineWidth = lineThickness
+            subSubwaveLayer?.lineWidth = lineThickness
         }
     }
-    private var waveLayer =  MSHFJelloLayer()
-    private var subwaveLayer: MSHFJelloLayer?
-    private var subSubwaveLayer: MSHFJelloLayer?
+
+    private let waveLayer = CAShapeLayer()
+    private var subwaveLayer: CAShapeLayer?
+    private var subSubwaveLayer: CAShapeLayer?
 
     convenience init(frame: CGRect, lineThickness: CGFloat) {
         self.init(frame: frame)
@@ -19,105 +21,96 @@ final public class MSHFLineView: MSHFView {
     }
 
     override public func initializeWaveLayers() {
-        let clearColor = CGColor(red: 0, green: 0, blue: 0, alpha: 0)
-
         layer.sublayers = nil
+        subwaveLayer = nil
+        subSubwaveLayer = nil
+        let clear = CGColor(gray: 0, alpha: 0)
 
         waveLayer.frame = bounds
-
+        waveLayer.contentsScale = contentScaleFactor
+        waveLayer.zPosition = 0
+        waveLayer.lineWidth = lineThickness
+        waveLayer.fillColor = clear
+        waveLayer.compositingFilter = siriEnabled ? "screenBlendMode" : nil
         layer.addSublayer(waveLayer)
 
-        waveLayer.zPosition = 0
-        waveLayer.lineWidth = 5
-        waveLayer.fillColor = clearColor
-
         if siriEnabled {
-            subwaveLayer = MSHFJelloLayer()
-            subSubwaveLayer = MSHFJelloLayer()
-
-            subSubwaveLayer!.frame = waveLayer.frame
-            subwaveLayer!.frame = subSubwaveLayer!.frame
-
-            layer.addSublayer(subwaveLayer!)
-            layer.addSublayer(subSubwaveLayer!)
-
-            subwaveLayer!.zPosition = -1
-            subSubwaveLayer!.zPosition = -2
-            subwaveLayer!.lineWidth = 5
-            subSubwaveLayer!.lineWidth = 5
-            subwaveLayer!.fillColor = clearColor
-            subSubwaveLayer!.fillColor = clearColor
+            let second = CAShapeLayer()
+            let third = CAShapeLayer()
+            second.frame = bounds
+            third.frame = bounds
+            second.contentsScale = contentScaleFactor
+            third.contentsScale = contentScaleFactor
+            second.zPosition = -1
+            third.zPosition = -2
+            second.lineWidth = lineThickness
+            third.lineWidth = lineThickness
+            second.fillColor = clear
+            third.fillColor = clear
+            second.compositingFilter = "screenBlendMode"
+            third.compositingFilter = "screenBlendMode"
+            layer.addSublayer(second)
+            layer.addSublayer(third)
+            subwaveLayer = second
+            subSubwaveLayer = third
         }
-
-        configureDisplayLink()
         resetWaveLayers()
     }
 
     override public func resetWaveLayers() {
-        guard self.points != nil else {
-            return
-        }
-
-        let path = createPath()
-
+        waveLayer.frame = bounds
+        subwaveLayer?.frame = bounds
+        subSubwaveLayer?.frame = bounds
+        let path = createPath(points: points)
         waveLayer.path = path
-        if siriEnabled {
-            subwaveLayer!.path = path
-            subSubwaveLayer!.path = path
-        }
+        subwaveLayer?.path = path
+        subSubwaveLayer?.path = path
     }
 
     @objc override public func updateWave(_ waveColor: CGColor, subwaveColor: CGColor) {
-        self.waveColor = waveColor
-        self.waveLayer.strokeColor = waveColor
+        super.updateWave(waveColor, subwaveColor: subwaveColor)
+        waveLayer.strokeColor = waveColor
+        waveLayer.compositingFilter = nil
+        subwaveLayer?.compositingFilter = nil
+        subSubwaveLayer?.compositingFilter = nil
     }
 
     @objc override public func updateWave(_ waveColor: CGColor, subwaveColor: CGColor, subSubwaveColor: CGColor) {
-        if subwaveLayer == nil || subSubwaveLayer == nil {
-            initializeWaveLayers()
-        }
-        self.waveColor = waveColor
-        self.subwaveColor = subwaveColor
-        self.subSubwaveColor = subSubwaveColor
+        super.updateWave(waveColor, subwaveColor: subwaveColor, subSubwaveColor: subSubwaveColor)
         waveLayer.strokeColor = waveColor
-        subwaveLayer!.strokeColor = subwaveColor
-        subSubwaveLayer!.strokeColor = subSubwaveColor
+        subwaveLayer?.strokeColor = subwaveColor
+        subSubwaveLayer?.strokeColor = subSubwaveColor
         waveLayer.compositingFilter = "screenBlendMode"
-        subwaveLayer!.compositingFilter = "screenBlendMode"
-        subSubwaveLayer!.compositingFilter = "screenBlendMode"
+        subwaveLayer?.compositingFilter = "screenBlendMode"
+        subSubwaveLayer?.compositingFilter = "screenBlendMode"
     }
 
     override public func redraw() {
-        super.redraw()
-
-        let path = createPath()
-        waveLayer.path = path
-
-        if siriEnabled {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                self?.subwaveLayer?.path = path
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.subSubwaveLayer?.path = path
-            }
+        mshf_setPath(createPath(points: points), for: waveLayer,
+                     animationKey: "mshf.path")
+        if let subwaveLayer {
+            mshf_setPath(createPath(points: mshfPoints250),
+                         for: subwaveLayer, animationKey: "mshf.path")
+        }
+        if let subSubwaveLayer {
+            mshf_setPath(createPath(points: mshfPoints500),
+                         for: subSubwaveLayer,
+                         animationKey: "mshf.path")
         }
     }
 
-    override public func setSampleData(_ data: UnsafeMutablePointer<Float>, length: Int32) {
-        super.setSampleData(data, length: length)
-
-        points[numberOfPoints - 1] = CGPoint(x: bounds.size.width, y: waveOffset)
+    override public func mshf_finalizePoints() {
+        points[numberOfPoints - 1] = CGPoint(x: bounds.width, y: waveOffset)
     }
 
-    private func createPath() -> CGPath {
+    private func createPath(points source: UnsafePointer<CGPoint>) -> CGPath {
         let path = CGMutablePath()
-
         path.move(to: CGPoint(x: 0, y: waveOffset))
-
-        for i in 1..<numberOfPoints {
-            path.addLine(to: self.points[i])
+        if numberOfPoints > 1 {
+            for index in 1..<numberOfPoints {
+                path.addLine(to: source[index])
+            }
         }
-
         return path
     }
 }
