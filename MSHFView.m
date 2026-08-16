@@ -134,11 +134,16 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
     if (shouldRegister == self.registeredWithHub) {
         return;
     }
-    self.registeredWithHub = shouldRegister;
     if (shouldRegister) {
+        // The hub reads registration state while computing its aggregate
+        // subscription, so publish intent before entering registerView:.
+        self.registeredWithHub = YES;
         [self mshf_ensureLayers];
-        [[MSHFAudioHub sharedHub] registerView:self];
+        if (![[MSHFAudioHub sharedHub] registerView:self]) {
+            self.registeredWithHub = NO;
+        }
     } else {
+        self.registeredWithHub = NO;
         [[MSHFAudioHub sharedHub] unregisterView:self];
     }
 }
@@ -314,7 +319,9 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
     }
     _preferredFramesPerSecond = preferredFramesPerSecond;
     self.lastFeatureTimestamp = 0;
-    [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
+    if (self.registeredWithHub) {
+        [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
+    }
 }
 
 - (void)setAudioFeatureMode:(MSHFAudioFeatureMode)audioFeatureMode {
@@ -329,7 +336,9 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
     [self mshf_resetMotionToBaseline];
     self.lastFeatureTimestamp = 0;
     [self mshf_markDirty];
-    [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
+    if (self.registeredWithHub) {
+        [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
+    }
 }
 
 - (void)setKeepsAudioCaptureWarm:(BOOL)keepsAudioCaptureWarm {
@@ -337,7 +346,9 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
         return;
     }
     _keepsAudioCaptureWarm = keepsAudioCaptureWarm;
-    [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
+    if (self.registeredWithHub) {
+        [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
+    }
 }
 
 - (void)setSiriEnabled:(BOOL)siriEnabled {
@@ -631,7 +642,9 @@ static float MSHFResampleSpectrum(const float *values, NSUInteger valueCount,
 - (void)mshf_markDirty {
     self.dirty = YES;
     self.animateAudioRedraw = NO;
-    [[MSHFAudioHub sharedHub] setViewsNeedDisplay];
+    if (self.registeredWithHub) {
+        [[MSHFAudioHub sharedHub] setViewsNeedDisplay];
+    }
 }
 
 - (BOOL)mshf_renderIfNeededAtTimestamp:(CFTimeInterval)timestamp {

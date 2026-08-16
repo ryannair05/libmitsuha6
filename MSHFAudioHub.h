@@ -23,8 +23,8 @@ typedef struct {
 /// Returns the one audio hub in the current UI process.
 + (instancetype)sharedHub;
 
-/// Registers a weakly held view and updates the union feature subscription.
-- (void)registerView:(MSHFView *)view;
+/// Registers a weakly held view and reports whether fixed capacity was available.
+- (BOOL)registerView:(MSHFView *)view;
 /// Removes a view and unsubscribes when no active views remain.
 - (void)unregisterView:(MSHFView *)view;
 /// Reconciles zeroed weak slots after a view is deallocated.

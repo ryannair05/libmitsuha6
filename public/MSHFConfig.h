@@ -53,7 +53,9 @@ NS_ASSUME_NONNULL_BEGIN
  - Parameter frame: The view-local rendering rectangle, measured in points.
  - Returns: A configured renderer view.
  - Important: Call from the main thread. Style-specific geometry settings
-   require creating a new view.
+   require creating a new view. Creating a replacement stops and releases the
+   configuration's previous view; the host remains responsible for removing
+   that old view and deactivating its constraints.
  */
 - (nullable MSHFView *)initializeViewWithFrame:(CGRect)frame;
 

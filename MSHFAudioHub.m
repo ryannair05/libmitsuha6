@@ -13,59 +13,106 @@
 #import <os/lock.h>
 #import <stdlib.h>
 #import <sys/socket.h>
+#import <time.h>
 #import <unistd.h>
 
-static dispatch_queue_t MSHFHubQueue;
-static dispatch_source_t MSHFHubReadSource;
-static dispatch_source_t MSHFHubSubscriptionTimer;
-static dispatch_source_t MSHFHubStalenessTimer;
-static int MSHFHubSocket = -1;
-static uint64_t MSHFHubSocketGeneration = 0;
-static uint64_t MSHFHubClientSessionID = 0;
-static uint64_t MSHFHubServerInstanceID = 0;
-static uint64_t MSHFHubRequestSequence = 0;
-static uint64_t MSHFHubLastFeatureSequence = 0;
-static uint64_t MSHFHubLastFeatureNanoseconds = 0;
-static uint32_t MSHFHubFeatureMask = 0;
-static uint16_t MSHFHubFeatureRate = 24;
-static uint16_t MSHFHubGraceSeconds = 0;
-static BOOL MSHFHubSubscriptionActive = NO;
-static BOOL MSHFHubOutputStale = NO;
-static BOOL MSHFHubServerResetPending = NO;
-static struct sockaddr_in MSHFHubServerAddress;
-static mach_timebase_info_data_t MSHFHubTimebase;
-static os_unfair_lock MSHFHubLatestFrameLock = OS_UNFAIR_LOCK_INIT;
-static MSHFFeatureFrame MSHFHubLatestFrame;
-static uint64_t MSHFHubLatestGeneration = 0;
-static uint64_t MSHFHubDeliveryEpoch = 0;
-static BOOL MSHFHubMainDeliveryPending = NO;
+/**
+ Queue-owned transport/session state. Construction initializes the queue,
+ timebase, and server address before publishing work; mutable transport fields
+ then stay on `queue`. The unfair lock is the sole cross-queue data handoff:
+ the hub queue publishes complete frames and the main queue copies them.
+ */
+typedef struct {
+    dispatch_queue_t queue;
+    dispatch_source_t readSource;
+    dispatch_source_t subscriptionTimer;
+    dispatch_source_t stalenessTimer;
+    int socketDescriptor;
+    uint64_t socketGeneration;
+    uint64_t clientSessionID;
+    uint64_t serverInstanceID;
+    uint64_t requestSequence;
+    uint64_t lastFeatureSequence;
+    uint64_t lastFeatureNanoseconds;
+    uint32_t featureMask;
+    uint16_t featureRate;
+    uint16_t graceSeconds;
+    BOOL subscriptionActive;
+    BOOL outputStale;
+    BOOL serverResetPending;
+    struct sockaddr_in serverAddress;
+    mach_timebase_info_data_t timebase;
+    os_unfair_lock latestFrameLock;
+    MSHFFeatureFrame latestFrame;
+    uint64_t latestGeneration;
+    uint64_t deliveryEpoch;
+    BOOL mainDeliveryPending;
+} MSHFHubTransportState;
+
+static MSHFHubTransportState MSHFHubTransport = {
+    .socketDescriptor = -1,
+    .featureRate = 24,
+    .latestFrameLock = OS_UNFAIR_LOCK_INIT,
+};
+
+#define MSHFHubQueue MSHFHubTransport.queue
+#define MSHFHubReadSource MSHFHubTransport.readSource
+#define MSHFHubSubscriptionTimer MSHFHubTransport.subscriptionTimer
+#define MSHFHubStalenessTimer MSHFHubTransport.stalenessTimer
+#define MSHFHubSocket MSHFHubTransport.socketDescriptor
+#define MSHFHubSocketGeneration MSHFHubTransport.socketGeneration
+#define MSHFHubClientSessionID MSHFHubTransport.clientSessionID
+#define MSHFHubServerInstanceID MSHFHubTransport.serverInstanceID
+#define MSHFHubRequestSequence MSHFHubTransport.requestSequence
+#define MSHFHubLastFeatureSequence MSHFHubTransport.lastFeatureSequence
+#define MSHFHubLastFeatureNanoseconds MSHFHubTransport.lastFeatureNanoseconds
+#define MSHFHubFeatureMask MSHFHubTransport.featureMask
+#define MSHFHubFeatureRate MSHFHubTransport.featureRate
+#define MSHFHubGraceSeconds MSHFHubTransport.graceSeconds
+#define MSHFHubSubscriptionActive MSHFHubTransport.subscriptionActive
+#define MSHFHubOutputStale MSHFHubTransport.outputStale
+#define MSHFHubServerResetPending MSHFHubTransport.serverResetPending
+#define MSHFHubServerAddress MSHFHubTransport.serverAddress
+#define MSHFHubTimebase MSHFHubTransport.timebase
+#define MSHFHubLatestFrameLock MSHFHubTransport.latestFrameLock
+#define MSHFHubLatestFrame MSHFHubTransport.latestFrame
+#define MSHFHubLatestGeneration MSHFHubTransport.latestGeneration
+#define MSHFHubDeliveryEpoch MSHFHubTransport.deliveryEpoch
+#define MSHFHubMainDeliveryPending MSHFHubTransport.mainDeliveryPending
 
 static const NSUInteger MSHFHubViewCapacity = 32;
 static const NSUInteger MSHFHubMaximumPacketsPerRead = 64;
 static const uint64_t MSHFHubFeatureStaleNanoseconds =
     1500 * NSEC_PER_MSEC;
-static __weak MSHFView *MSHFHubViews[32];
-static CADisplayLink *MSHFHubDisplayLink;
-static uint64_t MSHFHubMainDeliveryEpoch = 0;
-
 typedef struct {
     MSHFFeatureFrame frame;
     uint64_t frameGeneration;
     uint64_t deliveryEpoch;
 } MSHFHubFrameSnapshot;
 
-static BOOL MSHFHubContainsView(MSHFView *view) {
+@interface MSHFAudioHub () {
+  @public
+    // Main-thread-owned registry, rendering, and configuration state.
+    __weak MSHFView *_views[32];
+    CADisplayLink *_displayLink;
+    uint64_t _mainDeliveryEpoch;
+    BOOL _configurationUpdatePending;
+}
+- (void)mshf_displayLinkDidFire:(CADisplayLink *)displayLink;
+@end
+
+static BOOL MSHFHubContainsView(MSHFAudioHub *hub, MSHFView *view) {
     for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-        if (MSHFHubViews[index] == view) {
+        if (hub->_views[index] == view) {
             return YES;
         }
     }
     return NO;
 }
 
-static BOOL MSHFHubHasViews(void) {
+static BOOL MSHFHubHasViews(MSHFAudioHub *hub) {
     for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-        if (MSHFHubViews[index] != nil) {
+        if (hub->_views[index] != nil) {
             return YES;
         }
     }
@@ -73,6 +120,14 @@ static BOOL MSHFHubHasViews(void) {
 }
 
 static uint64_t MSHFHubMonotonicNanoseconds(void) {
+    if (MSHFHubTimebase.numer == 0 || MSHFHubTimebase.denom == 0) {
+        struct timespec time = {0};
+        if (clock_gettime(CLOCK_MONOTONIC, &time) != 0) {
+            return 0;
+        }
+        return (uint64_t)time.tv_sec * NSEC_PER_SEC +
+               (uint64_t)time.tv_nsec;
+    }
     uint64_t ticks = mach_continuous_time();
     __uint128_t scaled = (__uint128_t)ticks * MSHFHubTimebase.numer;
     return (uint64_t)(scaled / MSHFHubTimebase.denom);
@@ -106,9 +161,18 @@ static uint64_t MSHFHubCurrentFrameGeneration(void) {
     return generation;
 }
 
-static void MSHFHubResetViews(void) {
+/** Invalidates the latest-frame slot across subscription lifetimes. */
+static void MSHFHubAdvanceDeliveryEpoch(void) {
+    os_unfair_lock_lock(&MSHFHubLatestFrameLock);
+    ++MSHFHubDeliveryEpoch;
+    memset(&MSHFHubLatestFrame, 0, sizeof(MSHFHubLatestFrame));
+    ++MSHFHubLatestGeneration;
+    os_unfair_lock_unlock(&MSHFHubLatestFrameLock);
+}
+
+static void MSHFHubResetViews(MSHFAudioHub *hub) {
     for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-        MSHFView *view = MSHFHubViews[index];
+        MSHFView *view = hub->_views[index];
         [view mshf_resetAudioState];
     }
 }
@@ -123,7 +187,9 @@ static void MSHFHubCloseSocket(void) {
     }
 }
 
-static BOOL MSHFHubOpenSocket(void) {
+static void MSHFHubReadPackets(MSHFAudioHub *hub);
+
+static BOOL MSHFHubOpenSocket(MSHFAudioHub *hub) {
     if (MSHFHubSocket >= 0) {
         return YES;
     }
@@ -149,13 +215,16 @@ static BOOL MSHFHubOpenSocket(void) {
     }
 
     dispatch_source_t readSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, descriptor, 0, MSHFHubQueue);
+    if (!readSource) {
+        close(descriptor);
+        return NO;
+    }
 
     uint64_t generation = ++MSHFHubSocketGeneration;
     MSHFHubSocket = descriptor;
     MSHFHubReadSource = readSource;
     dispatch_source_set_event_handler(readSource, ^{
-      extern void MSHFHubReadPackets(void);
-      MSHFHubReadPackets();
+      MSHFHubReadPackets(hub);
     });
     dispatch_source_set_cancel_handler(readSource, ^{
       close(descriptor);
@@ -193,8 +262,8 @@ MSHFHubServerInstanceID, ++MSHFHubRequestSequence);
     return success;
 }
 
-static void MSHFHubSendSubscribe(void) {
-    if (!MSHFHubSubscriptionActive || !MSHFHubOpenSocket()) {
+static void MSHFHubSendSubscribe(MSHFAudioHub *hub) {
+    if (!MSHFHubSubscriptionActive || !MSHFHubOpenSocket(hub)) {
         return;
     }
     uint8_t payload[MSHF_PROTOCOL_SUBSCRIBE_PAYLOAD_SIZE] = {0};
@@ -207,7 +276,7 @@ static void MSHFHubSendSubscribe(void) {
     MSHFHubSendPacket(MSHFMessageTypeSubscribe, payload, sizeof(payload));
 }
 
-static void MSHFHubBeginSubscription(void) {
+static void MSHFHubBeginSubscription(MSHFAudioHub *hub) {
     if (!MSHFHubSubscriptionActive) {
         return;
     }
@@ -220,7 +289,7 @@ static void MSHFHubBeginSubscription(void) {
     }
     MSHFHubLastFeatureNanoseconds = MSHFHubMonotonicNanoseconds();
     MSHFHubOutputStale = NO;
-    MSHFHubSendSubscribe();
+    MSHFHubSendSubscribe(hub);
 }
 
 /**
@@ -231,7 +300,7 @@ static void MSHFHubBeginSubscription(void) {
  weakly registered views after unlocking. A generation change schedules
  exactly one follow-up so the newest frame cannot become stranded.
  */
-static void MSHFHubScheduleMainDelivery(void) {
+static void MSHFHubScheduleMainDelivery(MSHFAudioHub *hub) {
     if (MSHFHubMainDeliveryPending) {
         return;
     }
@@ -242,29 +311,30 @@ static void MSHFHubScheduleMainDelivery(void) {
       // that originally scheduled this block.
       MSHFHubFrameSnapshot snapshot = {0};
       MSHFHubCopyLatestFrame(&snapshot);
-      if (MSHFHubMainDeliveryEpoch != snapshot.deliveryEpoch) {
-          MSHFHubMainDeliveryEpoch = snapshot.deliveryEpoch;
-          MSHFHubResetViews();
+      if (hub->_mainDeliveryEpoch != snapshot.deliveryEpoch) {
+          hub->_mainDeliveryEpoch = snapshot.deliveryEpoch;
+          MSHFHubResetViews(hub);
       }
       for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-          MSHFView *view = MSHFHubViews[index];
+          MSHFView *view = hub->_views[index];
           if (view.isMSHFRunning) {
               [view mshf_applyFeatureFrame:&snapshot.frame];
           }
       }
-      MSHFHubDisplayLink.paused = NO;
+      hub->_displayLink.paused = NO;
 
       uint64_t deliveredGeneration = snapshot.frameGeneration;
       dispatch_async(MSHFHubQueue, ^{
         MSHFHubMainDeliveryPending = NO;
         if (MSHFHubCurrentFrameGeneration() != deliveredGeneration) {
-            MSHFHubScheduleMainDelivery();
+            MSHFHubScheduleMainDelivery(hub);
         }
       });
     });
 }
 
-static void MSHFHubPublishFrame(const MSHFFeatureFrame *frame) {
+static void MSHFHubPublishFrame(MSHFAudioHub *hub,
+                                const MSHFFeatureFrame *frame) {
     BOOL advancesDeliveryEpoch = MSHFHubServerResetPending;
     MSHFHubServerResetPending = NO;
     os_unfair_lock_lock(&MSHFHubLatestFrameLock);
@@ -274,7 +344,7 @@ static void MSHFHubPublishFrame(const MSHFFeatureFrame *frame) {
     MSHFHubLatestFrame = *frame;
     ++MSHFHubLatestGeneration;
     os_unfair_lock_unlock(&MSHFHubLatestFrameLock);
-    MSHFHubScheduleMainDelivery();
+    MSHFHubScheduleMainDelivery(hub);
 }
 
 static BOOL MSHFHubDecodeFeature(const uint8_t *payload, uint16_t length,
@@ -338,7 +408,8 @@ static BOOL MSHFHubDecodeFeature(const uint8_t *payload, uint16_t length,
     return cursor == payload + length;
 }
 
-static void MSHFHubHandlePacket(const uint8_t *packet, size_t length,
+static void MSHFHubHandlePacket(MSHFAudioHub *hub, const uint8_t *packet,
+                                size_t length,
                                 const struct sockaddr_in *address) {
     if (!MSHFHubAddressIsServer(address)) {
         return;
@@ -368,11 +439,11 @@ static void MSHFHubHandlePacket(const uint8_t *packet, size_t length,
         MSHFHubLastFeatureSequence = frame.sequence;
         MSHFHubLastFeatureNanoseconds = MSHFHubMonotonicNanoseconds();
         MSHFHubOutputStale = NO;
-        MSHFHubPublishFrame(&frame);
+        MSHFHubPublishFrame(hub, &frame);
     }
 }
 
-void MSHFHubReadPackets(void) {
+static void MSHFHubReadPackets(MSHFAudioHub *hub) {
     for (NSUInteger count = 0; count < MSHFHubMaximumPacketsPerRead; ++count) {
         uint8_t packet[MSHF_PROTOCOL_MAX_PACKET_SIZE];
         struct sockaddr_in address = {0};
@@ -388,14 +459,58 @@ void MSHFHubReadPackets(void) {
             break;
         }
         if (received > 0 && addressLength == sizeof(address)) {
-            MSHFHubHandlePacket(packet, (size_t)received, &address);
+            MSHFHubHandlePacket(hub, packet, (size_t)received, &address);
         }
     }
 }
 
-@interface MSHFAudioHub ()
-- (void)mshf_displayLinkDidFire:(CADisplayLink *)displayLink;
-@end
+/** Creates queue-owned lease timers, retrying missing resources on updates. */
+static void MSHFHubEnsureTimers(MSHFAudioHub *hub) {
+    if (!MSHFHubSubscriptionTimer) {
+        dispatch_source_t timer = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, MSHFHubQueue);
+        if (timer) {
+            MSHFHubSubscriptionTimer = timer;
+            dispatch_source_set_event_handler(timer, ^{
+              if (MSHFHubSubscriptionActive) {
+                  MSHFHubSendSubscribe(hub);
+              }
+            });
+            dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER,
+                                      DISPATCH_TIME_FOREVER, 0);
+            dispatch_activate(timer);
+        }
+    }
+
+    if (!MSHFHubStalenessTimer) {
+        dispatch_source_t timer = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, MSHFHubQueue);
+        if (timer) {
+            MSHFHubStalenessTimer = timer;
+            dispatch_source_set_event_handler(timer, ^{
+              if (!MSHFHubSubscriptionActive || MSHFHubOutputStale ||
+                  !MSHFHubLastFeatureNanoseconds) {
+                  return;
+              }
+              uint64_t now = MSHFHubMonotonicNanoseconds();
+              if (now - MSHFHubLastFeatureNanoseconds <=
+                  MSHFHubFeatureStaleNanoseconds) {
+                  return;
+              }
+              MSHFHubOutputStale = YES;
+              uint64_t staleGeneration = MSHFHubCurrentFrameGeneration();
+              dispatch_async(dispatch_get_main_queue(), ^{
+                if (MSHFHubCurrentFrameGeneration() == staleGeneration) {
+                    MSHFHubResetViews(hub);
+                }
+              });
+            });
+            dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER,
+                                      DISPATCH_TIME_FOREVER, 0);
+            dispatch_activate(timer);
+        }
+    }
+}
 
 @implementation MSHFAudioHub
 
@@ -411,7 +526,11 @@ void MSHFHubReadPackets(void) {
 - (instancetype)init {
     self = [super init];
     if (self) {
-        mach_timebase_info(&MSHFHubTimebase);
+        kern_return_t timebaseResult = mach_timebase_info(&MSHFHubTimebase);
+        if (timebaseResult != KERN_SUCCESS || MSHFHubTimebase.numer == 0 ||
+            MSHFHubTimebase.denom == 0) {
+            memset(&MSHFHubTimebase, 0, sizeof(MSHFHubTimebase));
+        }
         MSHFHubQueue = dispatch_queue_create(
             "com.ryannair05.libmitsuha6.audiohub", DISPATCH_QUEUE_SERIAL);
 
@@ -420,58 +539,24 @@ void MSHFHubReadPackets(void) {
         MSHFHubServerAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         MSHFHubServerAddress.sin_port = htons(MSHF_PROTOCOL_PORT);
 
-        MSHFHubSubscriptionTimer = dispatch_source_create(
-            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, MSHFHubQueue);
-        dispatch_source_set_event_handler(MSHFHubSubscriptionTimer, ^{
-          if (!MSHFHubSubscriptionActive) {
-              return;
-          }
-          MSHFHubSendSubscribe();
+        dispatch_async(MSHFHubQueue, ^{
+          MSHFHubEnsureTimers(self);
         });
-        dispatch_source_set_timer(MSHFHubSubscriptionTimer,
-                                  DISPATCH_TIME_FOREVER,
-                                  DISPATCH_TIME_FOREVER, 0);
-        dispatch_activate(MSHFHubSubscriptionTimer);
-
-        MSHFHubStalenessTimer = dispatch_source_create(
-            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, MSHFHubQueue);
-        dispatch_source_set_event_handler(MSHFHubStalenessTimer, ^{
-          if (!MSHFHubSubscriptionActive || MSHFHubOutputStale ||
-              !MSHFHubLastFeatureNanoseconds) {
-              return;
-          }
-          uint64_t now = MSHFHubMonotonicNanoseconds();
-          if (now - MSHFHubLastFeatureNanoseconds <=
-              MSHFHubFeatureStaleNanoseconds) {
-              return;
-          }
-          MSHFHubOutputStale = YES;
-          uint64_t staleGeneration = MSHFHubCurrentFrameGeneration();
-          dispatch_async(dispatch_get_main_queue(), ^{
-            if (MSHFHubCurrentFrameGeneration() == staleGeneration) {
-                MSHFHubResetViews();
-            }
-          });
-        });
-        dispatch_source_set_timer(MSHFHubStalenessTimer,
-                                  DISPATCH_TIME_FOREVER,
-                                  DISPATCH_TIME_FOREVER, 0);
-        dispatch_activate(MSHFHubStalenessTimer);
     }
     return self;
 }
 
 - (void)mshf_ensureDisplayLink {
     NSAssert([NSThread isMainThread], @"Display link must be main-thread owned");
-    if (MSHFHubDisplayLink) {
+    if (_displayLink) {
         return;
     }
-    MSHFHubDisplayLink =
+    _displayLink =
         [CADisplayLink displayLinkWithTarget:self
                                     selector:@selector(mshf_displayLinkDidFire:)];
-    [MSHFHubDisplayLink addToRunLoop:NSRunLoop.mainRunLoop
-                             forMode:NSRunLoopCommonModes];
-    MSHFHubDisplayLink.paused = YES;
+    [_displayLink addToRunLoop:NSRunLoop.mainRunLoop
+                       forMode:NSRunLoopCommonModes];
+    _displayLink.paused = YES;
 }
 
 - (void)mshf_updateConfiguration {
@@ -481,7 +566,7 @@ void MSHFHubReadPackets(void) {
     BOOL warm = NO;
     NSUInteger count = 0;
     for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-        MSHFView *view = MSHFHubViews[index];
+        MSHFView *view = _views[index];
         if (!view.isMSHFRunning) {
             continue;
         }
@@ -495,65 +580,80 @@ void MSHFHubReadPackets(void) {
     rate = MIN(MAX(rate, 5), 60);
 
     [self mshf_ensureDisplayLink];
-    MSHFHubDisplayLink.preferredFrameRateRange =
+    _displayLink.preferredFrameRateRange =
         CAFrameRateRangeMake(MAX(5, rate / 2), rate, rate);
     if (count == 0) {
-        MSHFHubDisplayLink.paused = YES;
+        _displayLink.paused = YES;
     }
 
     dispatch_async(MSHFHubQueue, ^{
+      MSHFHubEnsureTimers(self);
       BOOL wasActive = MSHFHubSubscriptionActive;
       MSHFHubFeatureMask = mask;
       MSHFHubFeatureRate = (uint16_t)rate;
       MSHFHubGraceSeconds = warm ? 10 : 0;
       MSHFHubSubscriptionActive = count > 0;
+      if (wasActive != MSHFHubSubscriptionActive) {
+          MSHFHubAdvanceDeliveryEpoch();
+      }
 
       if (!MSHFHubSubscriptionActive) {
           if (wasActive && MSHFHubSocket >= 0) {
               MSHFHubSendPacket(MSHFMessageTypeUnsubscribe, NULL, 0);
           }
-          dispatch_source_set_timer(MSHFHubSubscriptionTimer,
-                                    DISPATCH_TIME_FOREVER,
-                                    DISPATCH_TIME_FOREVER, 0);
-          dispatch_source_set_timer(MSHFHubStalenessTimer,
-                                    DISPATCH_TIME_FOREVER,
-                                    DISPATCH_TIME_FOREVER, 0);
+          if (MSHFHubSubscriptionTimer) {
+              dispatch_source_set_timer(MSHFHubSubscriptionTimer,
+                                        DISPATCH_TIME_FOREVER,
+                                        DISPATCH_TIME_FOREVER, 0);
+          }
+          if (MSHFHubStalenessTimer) {
+              dispatch_source_set_timer(MSHFHubStalenessTimer,
+                                        DISPATCH_TIME_FOREVER,
+                                        DISPATCH_TIME_FOREVER, 0);
+          }
           MSHFHubCloseSocket();
       } else {
-          dispatch_source_set_timer(
-              MSHFHubSubscriptionTimer,
-              dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
-              5 * NSEC_PER_SEC,
-              100 * NSEC_PER_MSEC);
-          dispatch_source_set_timer(
-              MSHFHubStalenessTimer,
-              dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
-              500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+          if (MSHFHubSubscriptionTimer) {
+              dispatch_source_set_timer(
+                  MSHFHubSubscriptionTimer,
+                  dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                  5 * NSEC_PER_SEC,
+                  100 * NSEC_PER_MSEC);
+          }
+          if (MSHFHubStalenessTimer) {
+              dispatch_source_set_timer(
+                  MSHFHubStalenessTimer,
+                  dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                  500 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+          }
           if (!wasActive) {
-              MSHFHubBeginSubscription();
+              MSHFHubBeginSubscription(self);
           } else {
-              MSHFHubSendSubscribe();
+              MSHFHubSendSubscribe(self);
           }
       }
     });
 }
 
-- (void)registerView:(MSHFView *)view {
+- (BOOL)registerView:(MSHFView *)view {
     if (![NSThread isMainThread]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-          [self registerView:view];
-        });
-        return;
+        NSAssert(NO, @"View registration must run on main");
+        return NO;
     }
-    if (!MSHFHubContainsView(view)) {
+    BOOL registered = MSHFHubContainsView(self, view);
+    if (!registered) {
         for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-            if (MSHFHubViews[index] == nil) {
-                MSHFHubViews[index] = view;
+            if (_views[index] == nil) {
+                _views[index] = view;
+                registered = YES;
                 break;
             }
         }
     }
-    [self mshf_updateConfiguration];
+    if (registered) {
+        [self mshf_updateConfiguration];
+    }
+    return registered;
 }
 
 - (void)unregisterView:(MSHFView *)view {
@@ -564,8 +664,8 @@ void MSHFHubReadPackets(void) {
         return;
     }
     for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-        if (MSHFHubViews[index] == view) {
-            MSHFHubViews[index] = nil;
+        if (_views[index] == view) {
+            _views[index] = nil;
         }
     }
     [self mshf_updateConfiguration];
@@ -589,9 +689,14 @@ void MSHFHubReadPackets(void) {
         });
         return;
     }
-    if (MSHFHubContainsView(view)) {
-        [self mshf_updateConfiguration];
+    if (!MSHFHubContainsView(self, view) || _configurationUpdatePending) {
+        return;
     }
+    _configurationUpdatePending = YES;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      self->_configurationUpdatePending = NO;
+      [self mshf_updateConfiguration];
+    });
 }
 
 - (void)setViewsNeedDisplay {
@@ -601,16 +706,16 @@ void MSHFHubReadPackets(void) {
         });
         return;
     }
-    if (MSHFHubHasViews()) {
+    if (MSHFHubHasViews(self)) {
         [self mshf_ensureDisplayLink];
-        MSHFHubDisplayLink.paused = NO;
+        _displayLink.paused = NO;
     }
 }
 
 - (void)mshf_displayLinkDidFire:(CADisplayLink *)displayLink {
     BOOL remainsDirty = NO;
     for (NSUInteger index = 0; index < MSHFHubViewCapacity; ++index) {
-        MSHFView *view = MSHFHubViews[index];
+        MSHFView *view = _views[index];
         if (view.isMSHFRunning) {
             remainsDirty |=
                 [view mshf_renderIfNeededAtTimestamp:displayLink.timestamp];

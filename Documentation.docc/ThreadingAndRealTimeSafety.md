@@ -28,6 +28,11 @@ fixed-size frame, applies the copy to weakly registered views after unlocking,
 and schedules one more delivery only if the generation advanced. Neither queue
 synchronously waits for the other.
 
+The hub groups queue-confined transport/session fields separately from its
+main-thread registry, display-link, and configuration fields. A subscription
+epoch invalidates the latest-frame slot whenever the active subscription starts
+or stops, preventing a coalesced frame from crossing subscription lifetimes.
+
 Every public view/configuration call and all UIKit, QuartzCore, point-history,
 and renderer mutations are main-thread-only. `start()` and `stop()` accept
 off-main calls for compatibility by forwarding them to main, but callers

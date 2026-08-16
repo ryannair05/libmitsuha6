@@ -52,7 +52,7 @@
 }
 
 - (void)resetWaveLayers {
-    CGPathRef baseline = [self mshf_pathForPoints:self.points].CGPath;
+    CGPathRef baseline = [self mshf_copyPathForPoints:self.points];
     redBars.frame = self.bounds;
     redBars.path = baseline;
     if (greenBars) {
@@ -63,12 +63,20 @@
         blueBars.frame = self.bounds;
         blueBars.path = baseline;
     }
+    CGPathRelease(baseline);
 }
 
 - (void)updateWaveColor:(CGColorRef)waveColor
            subwaveColor:(CGColorRef)subwaveColor {
-    [super updateWaveColor:waveColor subwaveColor:subwaveColor];
+    [super updateWaveColor:waveColor
+              subwaveColor:subwaveColor
+           subSubwaveColor:subwaveColor];
     redBars.fillColor = waveColor;
+    greenBars.fillColor = subwaveColor;
+    blueBars.fillColor = subwaveColor;
+    redBars.hidden = NO;
+    greenBars.hidden = NO;
+    blueBars.hidden = NO;
     redBars.compositingFilter = nil;
     greenBars.compositingFilter = nil;
     blueBars.compositingFilter = nil;
@@ -83,15 +91,21 @@
     redBars.fillColor = waveColor;
     greenBars.fillColor = subwaveColor;
     blueBars.fillColor = subSubwaveColor;
+    redBars.hidden = NO;
+    greenBars.hidden = NO;
+    blueBars.hidden = NO;
+    redBars.compositingFilter = @"screenBlendMode";
+    greenBars.compositingFilter = @"screenBlendMode";
+    blueBars.compositingFilter = @"screenBlendMode";
 }
 
-- (UIBezierPath *)mshf_pathForPoints:(const CGPoint *)points {
+- (CGPathRef)mshf_copyPathForPoints:(const CGPoint *)points {
     CGFloat step = (CGRectGetWidth(self.bounds) - self.barSpacing) /
                    (CGFloat)self.numberOfPoints;
     CGFloat barWidth = MAX(step - self.barSpacing, 1);
     step = MAX(step, 1);
     CGFloat viewHeight = CGRectGetHeight(self.bounds);
-    UIBezierPath *path = [UIBezierPath bezierPath];
+    CGMutablePathRef path = CGPathCreateMutable();
     for (NSInteger index = 0; index < self.numberOfPoints; ++index) {
         CGFloat y = isfinite(points[index].y) ? points[index].y : self.waveOffset;
         CGFloat height = MAX(viewHeight - y, 1);
@@ -99,25 +113,24 @@
                                       barWidth, height);
         CGFloat radius = MIN(MAX(self.barCornerRadius, 0),
                              MIN(barWidth, height) / 2);
-        [path appendPath:[UIBezierPath bezierPathWithRoundedRect:rectangle
-                                                    cornerRadius:radius]];
+        CGPathAddRoundedRect(path, NULL, rectangle, radius, radius);
     }
     return path;
 }
 
 - (void)redraw {
-    [self mshf_setPath:[self mshf_pathForPoints:self.points].CGPath
-               forLayer:redBars
-           animationKey:@"mshf.path"];
+    CGPathRef path = [self mshf_copyPathForPoints:self.points];
+    [self mshf_setPath:path forLayer:redBars animationKey:@"mshf.path"];
+    CGPathRelease(path);
     if (self.siriEnabled) {
-        [self mshf_setPath:
-                  [self mshf_pathForPoints:[self mshf_pointsAtHistoryAge:0.25]].CGPath
-                   forLayer:greenBars
-               animationKey:@"mshf.path"];
-        [self mshf_setPath:
-                  [self mshf_pathForPoints:[self mshf_pointsAtHistoryAge:0.50]].CGPath
-                   forLayer:blueBars
-               animationKey:@"mshf.path"];
+        path = [self mshf_copyPathForPoints:
+                         [self mshf_pointsAtHistoryAge:0.25]];
+        [self mshf_setPath:path forLayer:greenBars animationKey:@"mshf.path"];
+        CGPathRelease(path);
+        path = [self mshf_copyPathForPoints:
+                         [self mshf_pointsAtHistoryAge:0.50]];
+        [self mshf_setPath:path forLayer:blueBars animationKey:@"mshf.path"];
+        CGPathRelease(path);
     }
 }
 

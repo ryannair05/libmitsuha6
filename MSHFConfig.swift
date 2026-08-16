@@ -87,6 +87,11 @@ private func colorFromPropertyList(value: String) -> CGColor? {
     /// - Returns: A configured renderer view.
     /// - Important: Call this method on the main thread.
     @objc public func initializeView(withFrame frame: CGRect) -> MSHFView? {
+        // The host owns hierarchy and constraint teardown. This configuration
+        // only invalidates its retained renderer and its audio intent.
+        view?.stop()
+        view = nil
+
         let barSpacing = prefs["barSpacing"] as? CGFloat ?? 5
         let barCornerRadius = prefs["barCornerRadius"] as? CGFloat ?? 0
         let lineThickness = prefs["lineThickness"] as? CGFloat ?? 5
