@@ -1,10 +1,10 @@
 Package: com.ryannair05.libmitsuha6
 Name: libmitsuha6
-Version: 2.1
+Version: 2.2
 Architecture: iphoneos-arm
 Description: An advanced audio visualizer library for Mitsuha 6
 Maintainer: Ryan Nair
 Author: Ryan Nair
 Section: Development
-Depends: com.ryannair05.audiosnapshotserver2 (>= 2.1), firmware (>= 15.0)
-Breaks: com.ryannair05.mitsuha6 (<< 2.0)
+Depends: com.ryannair05.audiosnapshotserver2 (>= 2.2), firmware (>= 15.0)
+Breaks: com.ryannair05.mitsuha6 (<< 2.2)

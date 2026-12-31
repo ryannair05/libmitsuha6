@@ -5,13 +5,12 @@ Keep every operation on its designated execution context.
 ## Data flow
 
 ```text
-AudioUnit render thread
-  -> fixed-capacity sample/descriptor rings
-  -> serial analysis/control queue
-  -> loopback UDP
-  -> libmitsuha6 hub queue
-  -> main queue
-  -> per-view display-link rendering
+AudioUnit render thread (iOS 15-17) -> fixed-capacity rings -> serial control queue
+  or ATAudioTap AudioQueue (iOS 18+) -> serial control queue
+  -> loopback UDP (out-of-process) or direct MSHFLocalServer callback (in-process)
+  -> libmitsuha6 hub queue (targets server control queue when in-process)
+  -> CADisplayLink on the main run loop (latest frame only)
+  -> one Core Animation transaction for all views
 ```
 
 The AudioUnit render callback belongs to AudioSnapshotServer2. It may only
@@ -22,18 +21,20 @@ FFT work, or use sockets.
 
 The libmitsuha6 hub queue exclusively owns its socket, protocol parser,
 subscription state, and lease timers. It publishes complete feature frames
-under a small unfair lock and coalesces packets so at most one main delivery is
-outstanding. The main block holds that lock only while copying the newest
-fixed-size frame, applies the copy to weakly registered views after unlocking,
-and schedules one more delivery only if the generation advanced. Neither queue
+under a small unfair lock, where a newer frame replaces one not yet read. The
+display link holds that lock only while copying the newest fixed-size frame, then
+moves the weakly registered views in one Core Animation transaction. It pauses
+when nothing moves, and the next published frame wakes it. Neither queue
 synchronously waits for the other.
 
 The hub groups queue-confined transport/session fields separately from its
-main-thread registry, display-link, and configuration fields. A subscription
-epoch invalidates the latest-frame slot whenever the active subscription starts
-or stops, preventing a coalesced frame from crossing subscription lifetimes.
+main-thread registry and configuration fields. The latest-frame slot is
+invalidated whenever the active subscription starts or stops (both on the main
+thread when the last active view unregisters and on the hub queue), preventing a
+coalesced frame from crossing subscription lifetimes.
 
 Every public view/configuration call and all UIKit, QuartzCore, point-history,
-and renderer mutations are main-thread-only. `start()` and `stop()` accept
-off-main calls for compatibility by forwarding them to main, but callers
-should not depend on that forwarding for ordering.
+and renderer mutations are main-thread-only, and nothing forwards a call from
+another thread. The exceptions are ``MSHFAverageColorOfImage`` and
+``MSHFAverageColorOfImageData``, which read a picture and belong on a
+background queue. A serial one keeps the newest color last.

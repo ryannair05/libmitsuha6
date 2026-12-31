@@ -49,13 +49,21 @@ discontinuity, nonfinite input, and system mix at bits 0 through 4.
 
 A client chooses a nonzero random session ID and refreshes its idempotent
 subscription every five seconds. The server expires it after fifteen seconds.
-The server chooses a new nonzero instance ID each time `mediaserverd` loads the
-tweak. A changed instance resets client sequence and renderer history.
-This remains necessary when a UI process and its UDP socket outlive a
-standalone `mediaserverd` restart.
+The server chooses a new nonzero instance ID each time its host process loads
+the tweak, and puts it on every feature. A changed instance resets client
+sequence tracking, for a UI process that outlives a restart of the host
+process. Requests leave the field zero and the server ignores it: a client may
+still know the instance from before the restart, and must be let in.
+
+A client connects its socket to the server, so the kernel drops what anyone else
+sends to it. It checks a packet's lengths and identity, but not its values: the
+server replaces samples that can't be audio before it analyzes them, and keeps
+waveforms within -1...1 and spectra within 0...1.
 
 Request sequences reject duplicate or stale control packets. Feature sequences
 reject duplicate and out-of-order datagrams and are not retransmitted. A stream
-epoch changes when the capture source or its format changes; clients must not
-combine histories across epochs. The protocol describes a system mix, not
-per-process isolation.
+epoch changes when the capture source or its format changes. While nothing is audible,
+the server repeats one silent frame every two seconds. A client that gets no frame for
+three hides its waves. The system mix status is set when
+the source is the whole output mix (iOS 15-17) and clear when it is the Now
+Playing app alone (iOS 18 and later).

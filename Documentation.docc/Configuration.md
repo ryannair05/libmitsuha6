@@ -5,6 +5,9 @@ Configure Mitsuha views from the trusted local property-list domain.
 Application keys are stored as `MSHF<Application><Key>`, then mapped to the
 lower-camel-case keys below. Configuration and reload are main-thread-only.
 
+A value of the wrong type, or a number that isn't finite or reaches a million,
+counts as missing.
+
 | Key | Plist type | Default | Range / values | Live update | Recreation |
 | --- | --- | --- | --- | --- | --- |
 | `enabled` | Boolean | `true` | Boolean | yes | no |
@@ -14,7 +17,7 @@ lower-camel-case keys below. Configuration and reload are main-thread-only.
 | `waveOffsetOffset` | Number | `0` | additional Y points | yes | no |
 | `dynamicColorAlpha` | Number | `0.7` | recommended 0...1 | yes | no |
 | `waveColor` | String | gray | RGB hex with optional `:alpha` | yes | no |
-| `fps` | Number | `24` | 5...60 Hz | yes | no |
+| `fps` | Number | `30` | 5...60 Hz, raised to a divisor of 60 | yes | no |
 | `numberOfPoints` | Integer | `8` | 4...32 | yes | no |
 | `gain` | Number | `50` | finite appearance multiplier | yes | no |
 | `sensitivity` | Number | `1` | finite appearance multiplier | yes | no |

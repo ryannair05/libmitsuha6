@@ -1,82 +1,68 @@
 #import "MSHFViewInternal.h"
 
 #import <QuartzCore/QuartzCore.h>
-#import <float.h>
 
-static const NSInteger MSHFMinimumPoints = 4;
-static const NSInteger MSHFMaximumPoints = 32;
-static const NSUInteger MSHFHistoryCapacity = 64;
+/// More than half a second, the oldest trail's age, at up to 120 frames a second.
+enum { MSHFHistoryCapacity = 64 };
+static const CFTimeInterval MSHFTrailAges[MSHFTrailCount] = {0, 0.25, 0.5};
 static const NSTimeInterval MSHFAudioVisibilityDuration = 0.5;
+/// After a longer wait than this, the waves go on from where they were.
+static const CFTimeInterval MSHFLongestStep = 0.1;
+/// Smaller movements, in points, aren't worth a commit.
+static const CGFloat MSHFDeadband = 0.15;
+/// How long the reach waits before it rises. Longer than any trail remembers.
+static const CFTimeInterval MSHFReachWindow = 2;
 
+/// The points' heights at one moment. Their x never changes between layouts.
 typedef struct {
-    CFTimeInterval timestamp;
-    CGPoint points[32];
-    BOOL valid;
-} MSHFPointSnapshot;
+    CFTimeInterval time;
+    CGFloat y[MSHFMaximumPoints];
+} MSHFHeights;
 
-@interface MSHFViewStorage : NSObject {
-@public
-    CGPoint points[32];
-    MSHFPointSnapshot history[64];
-    CGPoint history250[32];
-    CGPoint history500[32];
-    NSUInteger historyWrite;
-    NSUInteger historyCount;
-    BOOL hasLastFrame;
+@interface MSHFView () {
+    /// Where the audio wants the points to be.
+    CGPoint _points[MSHFMaximumPoints];
+    /// Where they are, and how fast they move, in points a second.
+    CGFloat _heights[MSHFMaximumPoints];
+    CGFloat _velocities[MSHFMaximumPoints];
+    /// The moment `_heights` is for.
+    CFTimeInterval _heightsTime;
+    /// Time in which the waves moved. It stands still while they are paused.
+    CFTimeInterval _motionTime;
+    CFTimeInterval _lastMovement;
+    MSHFHeights _history[MSHFHistoryCapacity];
+    NSUInteger _historyWrite;
+    NSUInteger _historyCount;
+    /// What each trail's layers show.
+    CGFloat _drawnHeights[MSHFTrailCount][MSHFMaximumPoints];
+    BOOL _hasDrawn[MSHFTrailCount];
+    BOOL _ignoresDeadband;
+    /// The lowest point of this window and of the one before it.
+    CGFloat _lowest[2];
+    CFTimeInterval _lowestSince;
+    uint64_t _audioVisibilityGeneration;
+    CGRect _lastLaidOutBounds;
+    BOOL _layersInitialized;
+    BOOL _paused;
+    BOOL _wantsAudio;
+    BOOL _wantsPreview;
+    BOOL _registeredWithHub;
+    BOOL _audioHidden;
 }
 @end
-
-@implementation MSHFViewStorage
-@end
-
-@interface MSHFView ()
-@property(nonatomic, strong) MSHFViewStorage *storage;
-@property(nonatomic) BOOL wantsAudio;
-@property(nonatomic) BOOL registeredWithHub;
-@property(nonatomic) BOOL layersInitialized;
-@property(nonatomic) BOOL dirty;
-@property(nonatomic) BOOL animateAudioRedraw;
-@property(nonatomic) BOOL audioHidden;
-@property(nonatomic) CFTimeInterval lastRenderTimestamp;
-@property(nonatomic) CFTimeInterval lastFeatureTimestamp;
-@property(nonatomic) uint64_t lastStreamEpoch;
-@property(nonatomic) uint64_t audioVisibilityGeneration;
-@property(nonatomic) CGRect lastLaidOutBounds;
-- (void)mshf_resetMotionToBaseline;
-- (void)mshf_resetHiddenGeometry;
-- (void)mshf_setAudioHidden:(BOOL)hidden animated:(BOOL)animated;
-@end
-
-static void MSHFRemoveRendererAnimationsRecursively(CALayer *layer) {
-    for (CALayer *sublayer in layer.sublayers) {
-        [sublayer removeAllAnimations];
-        MSHFRemoveRendererAnimationsRecursively(sublayer);
-    }
-}
-
-static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
-    static CAMediaTimingFunction *timingFunction;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-      timingFunction =
-          [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionDefault];
-    });
-    return timingFunction;
-}
 
 @implementation MSHFView
 
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        _storage = [[MSHFViewStorage alloc] init];
         _numberOfPoints = 8;
         _gain = 50;
         _sensitivity = 1;
-        _preferredFramesPerSecond = 24;
+        _preferredFramesPerSecond = 30;
         _audioFeatureMode = MSHFAudioFeatureModeWaveform;
         _audioHidden = YES;
-        _lastLaidOutBounds = CGRectNull;
+        _lastLaidOutBounds = self.bounds;
         self.userInteractionEnabled = NO;
         self.alpha = 0;
         [self mshf_updatePointCoordinates];
@@ -91,37 +77,28 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
           [hub pruneDeallocatedViews];
         });
     }
-    if (_waveColor) {
-        CGColorRelease(_waveColor);
-    }
-    if (_subwaveColor) {
-        CGColorRelease(_subwaveColor);
-    }
-    if (_subSubwaveColor) {
-        CGColorRelease(_subSubwaveColor);
-    }
+    CGColorRelease(_waveColor);
+    CGColorRelease(_subwaveColor);
+    CGColorRelease(_subSubwaveColor);
 }
 
 - (CGPoint *)points {
-    return self.storage->points;
+    return _points;
 }
 
 - (BOOL)isMSHFRunning {
-    return self.registeredWithHub;
+    return _registeredWithHub && _wantsAudio;
 }
 
-- (void)mshf_performOnMain:(dispatch_block_t)block {
-    if ([NSThread isMainThread]) {
-        block();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), block);
-    }
+- (BOOL)mshf_isPreviewing {
+    return _registeredWithHub && _wantsPreview;
 }
+
+#pragma mark - Geometry
 
 - (void)mshf_ensureLayers {
-    NSAssert([NSThread isMainThread], @"Layer setup must run on main");
-    if (!self.layersInitialized) {
-        self.layersInitialized = YES;
+    if (!_layersInitialized) {
+        _layersInitialized = YES;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         [self initializeWaveLayers];
@@ -129,43 +106,96 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
     }
 }
 
-- (void)mshf_updateRegistration {
-    BOOL shouldRegister = self.wantsAudio && self.window != nil;
-    if (shouldRegister == self.registeredWithHub) {
-        return;
-    }
-    if (shouldRegister) {
-        // The hub reads registration state while computing its aggregate
-        // subscription, so publish intent before entering registerView:.
-        self.registeredWithHub = YES;
-        [self mshf_ensureLayers];
-        if (![[MSHFAudioHub sharedHub] registerView:self]) {
-            self.registeredWithHub = NO;
-        }
-    } else {
-        self.registeredWithHub = NO;
-        [[MSHFAudioHub sharedHub] unregisterView:self];
+- (void)mshf_updatePointCoordinates {
+    const CGFloat spacing =
+        CGRectGetWidth(self.bounds) / (CGFloat)(_numberOfPoints - 1);
+    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
+        _points[index] =
+            CGPointMake(MIN(index, _numberOfPoints - 1) * spacing, _waveOffset);
     }
 }
 
-- (void)mshf_resetHiddenGeometry {
-    [self mshf_resetMotionToBaseline];
-    if (self.layersInitialized) {
+/// Forgets all motion and redraws the layers on the baseline.
+- (void)mshf_resetGeometry {
+    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
+        _points[index].y = _waveOffset;
+    }
+    [self mshf_finalizePoints];
+    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
+        _heights[index] = _points[index].y;
+        _velocities[index] = 0;
+    }
+    _historyCount = 0;
+    _historyWrite = 0;
+    _lowest[0] = _lowest[1] = _waveOffset;
+    _lowestSince = _motionTime;
+    _mshf_reach = [self mshf_minimumReach];
+    memset(_hasDrawn, 0, sizeof(_hasDrawn));
+    if (_layersInitialized) {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
         [self resetWaveLayers];
         [CATransaction commit];
     }
-    self.dirty = NO;
-    self.animateAudioRedraw = NO;
+}
+
+/// Takes on a new size without interrupting the motion. A host that grows with an
+/// animation or under a finger resizes this view on every frame.
+- (void)mshf_fitGeometry {
+    const CGFloat spacing =
+        CGRectGetWidth(self.bounds) / (CGFloat)(_numberOfPoints - 1);
+    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
+        _points[index].x = MIN(index, _numberOfPoints - 1) * spacing;
+    }
+    [self mshf_finalizePoints];
+    _mshf_reach = MIN(MAX([self mshf_pixelBelow:_mshf_reach], [self mshf_minimumReach]),
+                      CGRectGetHeight(self.bounds));
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    [self resetWaveLayers];
+    [self mshf_redrawAllTrails];
+    [self redraw];
+    [CATransaction commit];
+    _ignoresDeadband = NO;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    const CGRect bounds = self.bounds;
+    [self mshf_ensureLayers];
+    if (CGRectEqualToRect(_lastLaidOutBounds, bounds)) {
+        return;
+    }
+    const BOOL isMoving = !_audioHidden && !CGRectIsEmpty(_lastLaidOutBounds);
+    _lastLaidOutBounds = bounds;
+    if (isMoving) {
+        [self mshf_fitGeometry];
+    } else {
+        [self mshf_updatePointCoordinates];
+        [self mshf_resetGeometry];
+    }
+}
+
+#pragma mark - Running
+
+- (void)mshf_updateRegistration {
+    MSHFAudioHub *hub = [MSHFAudioHub sharedHub];
+    const BOOL shouldRegister = (_wantsAudio || _wantsPreview) && self.window != nil;
+    if (shouldRegister) {
+        [self mshf_ensureLayers];
+        // The hub reads this while computing its subscription, so set it first.
+        _registeredWithHub = YES;
+        _registeredWithHub = [hub registerView:self];
+    } else if (_registeredWithHub) {
+        _registeredWithHub = NO;
+        [hub unregisterView:self];
+    }
 }
 
 - (void)mshf_setAudioHidden:(BOOL)hidden animated:(BOOL)animated {
-    NSAssert(NSThread.isMainThread,
-             @"Audio visibility must be main-thread confined");
-    self.audioHidden = hidden;
-    uint64_t generation = ++self.audioVisibilityGeneration;
-    CGFloat targetAlpha = hidden ? 0 : 1;
+    _audioHidden = hidden;
+    const uint64_t generation = ++_audioVisibilityGeneration;
+    const CGFloat targetAlpha = hidden ? 0 : 1;
 
     if (!animated) {
         [self.layer removeAllAnimations];
@@ -174,7 +204,7 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
         self.alpha = targetAlpha;
         [CATransaction commit];
         if (hidden) {
-            [self mshf_resetHiddenGeometry];
+            [self mshf_resetGeometry];
         }
         return;
     }
@@ -190,87 +220,74 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
                      }
                      completion:^(BOOL finished) {
                        typeof(self) self = weakSelf;
-                       if (!self ||
-                           self.audioVisibilityGeneration != generation ||
-                           self.audioHidden != hidden) {
-                           return;
-                       }
-                       if (hidden) {
-                           [self mshf_resetHiddenGeometry];
+                       if (hidden && self &&
+                           self->_audioVisibilityGeneration == generation) {
+                           [self mshf_resetGeometry];
                        }
                      }];
 }
 
 - (void)start {
-    __weak typeof(self) weakSelf = self;
-    [self mshf_performOnMain:^{
-      typeof(self) self = weakSelf;
-      if (!self || self.wantsAudio) {
-          return;
-      }
-      self.wantsAudio = YES;
-      [self mshf_updateRegistration];
-    }];
+    if (_wantsAudio) {
+        return;
+    }
+    _paused = NO;
+    _wantsPreview = NO;
+    _wantsAudio = YES;
+    [self mshf_updateRegistration];
+}
+
+- (void)pause {
+    if (!_wantsAudio) {
+        return;
+    }
+    _wantsAudio = NO;
+    _paused = !_audioHidden;
+    [self mshf_updateRegistration];
 }
 
 - (void)stop {
-    __weak typeof(self) weakSelf = self;
-    [self mshf_performOnMain:^{
-      typeof(self) self = weakSelf;
-      if (!self || !self.wantsAudio) {
-          return;
-      }
-      self.wantsAudio = NO;
-      [self mshf_updateRegistration];
-      if (self.window && !self.audioHidden) {
-          [self mshf_setAudioHidden:YES animated:YES];
-      } else if (!self.window) {
-          [self mshf_resetAudioState];
-      }
-    }];
+    if (!_wantsAudio && !_paused && !_wantsPreview) {
+        return;
+    }
+    _wantsAudio = NO;
+    _wantsPreview = NO;
+    _paused = NO;
+    [self mshf_updateRegistration];
+    [self mshf_audioDidStop];
+}
+
+- (void)startPreview {
+    if (_wantsPreview) {
+        return;
+    }
+    _paused = NO;
+    _wantsAudio = NO;
+    _wantsPreview = YES;
+    [self mshf_updateRegistration];
 }
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     [self mshf_updateRegistration];
     if (!self.window) {
-        [self mshf_resetAudioState];
+        _paused = NO;
+        [self mshf_audioDidStop];
     }
 }
 
-- (void)layoutSubviews {
-    [super layoutSubviews];
-    BOOL boundsChanged = CGRectIsNull(self.lastLaidOutBounds) ||
-                         !CGRectEqualToRect(self.lastLaidOutBounds,
-                                            self.bounds);
-    [self mshf_ensureLayers];
-    if (boundsChanged) {
-        self.lastLaidOutBounds = self.bounds;
-        [self mshf_updatePointCoordinates];
-        [self mshf_resetMotionToBaseline];
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        [self resetWaveLayers];
-        [CATransaction commit];
-        [self mshf_markDirty];
+- (void)mshf_audioDidStop {
+    if (!_audioHidden) {
+        [self mshf_setAudioHidden:YES animated:self.window != nil];
     }
 }
 
-- (void)mshf_clearHistory {
-    memset(self.storage->history, 0, sizeof(self.storage->history));
-    self.storage->historyCount = 0;
-    self.storage->historyWrite = 0;
-}
+#pragma mark - Settings
 
-- (void)mshf_resetMotionToBaseline {
-    MSHFRemoveRendererAnimationsRecursively(self.layer);
-    [self mshf_clearHistory];
-    self.storage->hasLastFrame = NO;
-    self.animateAudioRedraw = NO;
-    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
-        self.storage->points[index].y = self.waveOffset;
+- (void)mshf_audioSettingsDidChange {
+    if (_registeredWithHub) {
+        [[MSHFAudioHub sharedHub] viewConfigurationDidChange];
     }
-    [self mshf_finalizePoints];
 }
 
 - (void)setNumberOfPoints:(NSInteger)numberOfPoints {
@@ -281,35 +298,16 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
     }
     _numberOfPoints = numberOfPoints;
     [self mshf_updatePointCoordinates];
-    [self mshf_resetMotionToBaseline];
-    if (self.layersInitialized) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        [self resetWaveLayers];
-        [CATransaction commit];
-    }
-    [self mshf_markDirty];
+    [self mshf_resetGeometry];
 }
 
 - (void)setWaveOffset:(CGFloat)waveOffset {
-    NSAssert([NSThread isMainThread],
-             @"waveOffset must be changed on the main thread");
-    if (!isfinite(waveOffset)) {
-        waveOffset = 0;
-    }
     if (_waveOffset == waveOffset) {
         return;
     }
     _waveOffset = waveOffset;
     [self mshf_updatePointCoordinates];
-    [self mshf_resetMotionToBaseline];
-    if (self.layersInitialized) {
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        [self resetWaveLayers];
-        [CATransaction commit];
-    }
-    [self mshf_markDirty];
+    [self mshf_resetGeometry];
 }
 
 - (void)setPreferredFramesPerSecond:(NSInteger)preferredFramesPerSecond {
@@ -318,27 +316,22 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
         return;
     }
     _preferredFramesPerSecond = preferredFramesPerSecond;
-    self.lastFeatureTimestamp = 0;
-    if (self.registeredWithHub) {
-        [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
-    }
+    [self mshf_audioSettingsDidChange];
+}
+
+/// The setting, or the next rate that divides 60: every display shows that evenly.
+/// 24 on a 60 Hz one would alternate between two and three refreshes.
+- (float)mshf_framesPerSecond {
+    return 60.0f / (60 / _preferredFramesPerSecond);
 }
 
 - (void)setAudioFeatureMode:(MSHFAudioFeatureMode)audioFeatureMode {
-    if (audioFeatureMode != MSHFAudioFeatureModeWaveform &&
-        audioFeatureMode != MSHFAudioFeatureModeSpectrum) {
-        audioFeatureMode = MSHFAudioFeatureModeWaveform;
-    }
     if (_audioFeatureMode == audioFeatureMode) {
         return;
     }
     _audioFeatureMode = audioFeatureMode;
-    [self mshf_resetMotionToBaseline];
-    self.lastFeatureTimestamp = 0;
-    [self mshf_markDirty];
-    if (self.registeredWithHub) {
-        [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
-    }
+    [self mshf_resetGeometry];
+    [self mshf_audioSettingsDidChange];
 }
 
 - (void)setKeepsAudioCaptureWarm:(BOOL)keepsAudioCaptureWarm {
@@ -346,9 +339,7 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
         return;
     }
     _keepsAudioCaptureWarm = keepsAudioCaptureWarm;
-    if (self.registeredWithHub) {
-        [[MSHFAudioHub sharedHub] viewConfigurationDidChange:self];
-    }
+    [self mshf_audioSettingsDidChange];
 }
 
 - (void)setSiriEnabled:(BOOL)siriEnabled {
@@ -356,45 +347,27 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
         return;
     }
     _siriEnabled = siriEnabled;
-    [self mshf_resetMotionToBaseline];
-    self.layersInitialized = NO;
-    self.layer.sublayers = nil;
+    _layersInitialized = NO;
     [self mshf_ensureLayers];
-    [self mshf_markDirty];
+    [self mshf_resetGeometry];
+}
+
+static void MSHFSetColor(CGColorRef *color, CGColorRef newColor) {
+    CGColorRetain(newColor);
+    CGColorRelease(*color);
+    *color = newColor;
 }
 
 - (void)setWaveColor:(CGColorRef)waveColor {
-    if (_waveColor == waveColor) {
-        return;
-    }
-    CGColorRef retained = waveColor ? CGColorRetain(waveColor) : NULL;
-    if (_waveColor) {
-        CGColorRelease(_waveColor);
-    }
-    _waveColor = retained;
+    MSHFSetColor(&_waveColor, waveColor);
 }
 
 - (void)setSubwaveColor:(CGColorRef)subwaveColor {
-    if (_subwaveColor == subwaveColor) {
-        return;
-    }
-    CGColorRef retained = subwaveColor ? CGColorRetain(subwaveColor) : NULL;
-    if (_subwaveColor) {
-        CGColorRelease(_subwaveColor);
-    }
-    _subwaveColor = retained;
+    MSHFSetColor(&_subwaveColor, subwaveColor);
 }
 
 - (void)setSubSubwaveColor:(CGColorRef)subSubwaveColor {
-    if (_subSubwaveColor == subSubwaveColor) {
-        return;
-    }
-    CGColorRef retained =
-        subSubwaveColor ? CGColorRetain(subSubwaveColor) : NULL;
-    if (_subSubwaveColor) {
-        CGColorRelease(_subSubwaveColor);
-    }
-    _subSubwaveColor = retained;
+    MSHFSetColor(&_subSubwaveColor, subSubwaveColor);
 }
 
 - (void)updateWaveColor:(CGColorRef)waveColor
@@ -411,293 +384,250 @@ static CAMediaTimingFunction *MSHFDefaultMotionTimingFunction(void) {
     self.subSubwaveColor = subSubwaveColor;
 }
 
-- (void)mshf_updatePointCoordinates {
-    CGFloat width = CGRectGetWidth(self.bounds);
-    CGFloat spacing = self.numberOfPoints > 1
-                          ? width / (CGFloat)(self.numberOfPoints - 1)
-                          : 0;
-    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
-        self.storage->points[index] = CGPointMake(
-            MIN(index, self.numberOfPoints - 1) * spacing, self.waveOffset);
+#pragma mark - Frames
+
+/// The value at a fractional position in a frame's feature array.
+static float MSHFInterpolate(const float *values, float position) {
+    const int lower = (int)position;
+    const int upper = MIN(lower + 1, MSHF_PROTOCOL_MAX_FEATURE_VALUES - 1);
+    return values[lower] + (values[upper] - values[lower]) * (position - lower);
+}
+
+/// A few bars of nothing in particular: a kick, a slow swell and a moving melody.
+static void MSHFFillPreviewFrame(MSHFFeatureFrame *frame, double time) {
+    const double beat = fmod(time, 0.5);
+    const double kick = exp(-beat * 6);
+    const double swell = 0.65 + 0.35 * sin(time * 0.9);
+    for (int index = 0; index < MSHF_PROTOCOL_MAX_FEATURE_VALUES; ++index) {
+        const double x = index / (double)MSHF_PROTOCOL_MAX_FEATURE_VALUES;
+        const double wave = 0.55 * sin(x * 9 + time * 5.1) +
+                            0.45 * sin(x * 17 - time * 7.3) +
+                            0.35 * sin(x * 31 + time * 11.9);
+        frame->waveform[index] = (float)(wave * (0.26 + 0.42 * kick) * swell);
+        const double melody =
+            exp(-pow((x - 0.45 - 0.3 * sin(time * 1.7)) * 7, 2));
+        const double bass = exp(-x * 9) * (0.35 + 0.6 * kick);
+        frame->spectrum[index] = (float)MIN(
+            swell * (bass + 0.55 * melody + 0.12 * fabs(sin(x * 23 + time * 6))),
+            1);
     }
 }
 
-/// Preserves v1's fixed-stride signed waveform identity. In particular, the
-/// final input samples are intentionally not forced onto the final point.
-static float MSHFResampleCompatibilityWaveform(const float *values,
-                                                NSUInteger valueCount,
-                                                NSInteger pointIndex,
-                                                NSInteger pointCount) {
-    if (!values || valueCount == 0 || pointCount <= 0) {
-        return 0;
+- (BOOL)mshf_isAtTarget {
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        if (fabs(_heights[index] - _points[index].y) > MSHFDeadband) {
+            return NO;
+        }
     }
-    float position = (float)pointIndex * (float)valueCount /
-                     (float)pointCount;
-    NSUInteger lower = MIN((NSUInteger)floorf(position), valueCount - 1);
-    NSUInteger upper = MIN(lower + 1, valueCount - 1);
-    float fraction = position - floorf(position);
-    return values[lower] + (values[upper] - values[lower]) * fraction;
+    return YES;
 }
 
-/// Maps the complete logarithmic spectrum, including its highest band, onto
-/// the configured visual point count.
-static float MSHFResampleSpectrum(const float *values, NSUInteger valueCount,
-                                  NSInteger pointIndex,
-                                  NSInteger pointCount) {
-    if (!values || valueCount == 0 || pointCount <= 0) {
-        return 0;
+/// Fills in the points' targets from a frame's features.
+- (void)mshf_setPointsFromFrame:(const MSHFFeatureFrame *)frame {
+    const BOOL spectrum = _audioFeatureMode == MSHFAudioFeatureModeSpectrum;
+    const float *values = spectrum ? frame->spectrum : frame->waveform;
+    // The spectrum reaches the last point with its highest band. The waveform's
+    // stride stops short of the last samples.
+    const float stride =
+        spectrum ? (MSHF_PROTOCOL_MAX_FEATURE_VALUES - 1) / (float)(_numberOfPoints - 1)
+                 : MSHF_PROTOCOL_MAX_FEATURE_VALUES / (float)_numberOfPoints;
+    const float scale = (spectrum ? -_gain : _gain) * (float)_sensitivity;
+
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        float value = MSHFInterpolate(values, index * stride) * scale;
+        if (_limiter > 0) {
+            value = MIN(MAX(value, -_limiter), _limiter);
+        }
+        _points[index].y = _waveOffset + value;
     }
-    float position = 0;
-    if (valueCount > 1 && pointCount > 1) {
-        position = (float)pointIndex * (float)(valueCount - 1) /
-                   (float)(pointCount - 1);
+    [self mshf_finalizePoints];
+    if (![self mshf_isAtTarget]) {
+        _lastMovement = _motionTime;
     }
-    NSUInteger lower = MIN((NSUInteger)floorf(position), valueCount - 1);
-    NSUInteger upper = MIN(lower + 1, valueCount - 1);
-    float fraction = position - (float)lower;
-    return values[lower] + (values[upper] - values[lower]) * fraction;
 }
 
-/**
- Applies one decoded feature frame to this view's points and history.
+- (CGFloat)mshf_pixelBelow:(CGFloat)y {
+    const CGFloat scale = fabs(self.transform.d) * self.contentScaleFactor;
+    return scale > 0 ? ceil(y * scale - 0.01) / scale : ceil(y);
+}
 
- Threading: Main queue only.
- Ownership: The frame is borrowed for this call and copied into fixed view
- storage before returning.
- Discontinuities: Stream, timing, and explicit discontinuities reset motion so
- samples from different epochs never share one renderer history.
- */
-- (void)mshf_applyFeatureFrame:(const MSHFFeatureFrame *)frame {
-    NSAssert([NSThread isMainThread], @"Feature application must run on main");
-    if (!frame || !self.registeredWithHub) {
-        return;
+/// The least the waves reach down: in waveform mode they swing below the baseline.
+- (CGFloat)mshf_minimumReach {
+    const CGFloat swing =
+        _audioFeatureMode == MSHFAudioFeatureModeSpectrum ? 0 : 16;
+    return MIN(MAX([self mshf_pixelBelow:_waveOffset + swing], 0),
+               CGRectGetHeight(self.bounds));
+}
+
+/// Follows the waves down at once, but rises only after two windows without a
+/// point that low, because each move redraws everything below.
+- (void)mshf_updateReach {
+    CGFloat lowest = _waveOffset;
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        lowest = MAX(lowest, MAX(_points[index].y, _heights[index]));
     }
-    uint32_t requiredMask = self.audioFeatureMode == MSHFAudioFeatureModeSpectrum
-                                ? MSHFFeatureMaskSpectrum
-                                : MSHFFeatureMaskWaveform;
+    _lowest[0] = MAX(_lowest[0], lowest);
+    CGFloat reach = _mshf_reach;
+    if (lowest > reach) {
+        reach = lowest + 4;
+    } else if (_motionTime - _lowestSince >= MSHFReachWindow) {
+        const CGFloat needed = MAX(_lowest[0], _lowest[1]) + 4;
+        if (needed + 8 < reach) {
+            reach = needed;
+        }
+        _lowest[1] = _lowest[0];
+        _lowest[0] = lowest;
+        _lowestSince = _motionTime;
+    }
+    _mshf_reach = MIN(MAX([self mshf_pixelBelow:reach], [self mshf_minimumReach]),
+                      CGRectGetHeight(self.bounds));
+}
+
+/// Moves the points towards their targets like critically damped springs: they
+/// keep their speed when a target changes, and never swing past it on their own.
+- (void)mshf_advanceTo:(CFTimeInterval)time {
+    const CFTimeInterval step = MIN(MAX(time - _heightsTime, 0), MSHFLongestStep);
+    _heightsTime = MAX(_heightsTime, time);
+    _motionTime += step;
+    const CGFloat stiffness = [self mshf_stiffness];
+    const CGFloat decay = exp(-stiffness * step);
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        const CGFloat target = _points[index].y;
+        const CGFloat offset = _heights[index] - target;
+        const CGFloat push = _velocities[index] + stiffness * offset;
+        _heights[index] = target + (offset + push * step) * decay;
+        _velocities[index] =
+            (_velocities[index] - stiffness * push * step) * decay;
+    }
+}
+
+- (void)mshf_receiveFrame:(const MSHFFeatureFrame *)frame
+                     time:(CFTimeInterval)arrival {
+    const uint32_t requiredMask =
+        _audioFeatureMode == MSHFAudioFeatureModeSpectrum
+            ? MSHFFeatureMaskSpectrum
+            : MSHFFeatureMaskWaveform;
     if ((frame->presentFeatureMask & requiredMask) == 0) {
         return;
     }
-    CFTimeInterval now = CACurrentMediaTime();
-    BOOL streamChanged = self.lastStreamEpoch != frame->streamEpoch;
-    CFTimeInterval gapResetThreshold =
-        MAX(0.5, 3.0 / MAX(self.preferredFramesPerSecond, 5));
-    BOOL deliveryGap = self.lastFeatureTimestamp > 0 &&
-                       now - self.lastFeatureTimestamp >
-                           gapResetThreshold;
-    BOOL motionDiscontinuity =
-        streamChanged || deliveryGap ||
-        (frame->status & MSHFFeatureStatusDiscontinuity) != 0;
-    if (streamChanged) {
-        self.lastStreamEpoch = frame->streamEpoch;
-    }
-    self.lastFeatureTimestamp = now;
-
-    BOOL shouldHide = (frame->status & MSHFFeatureStatusSilence) != 0;
-    if (shouldHide) {
-        if (!self.audioHidden) {
-            [self mshf_setAudioHidden:YES animated:YES];
-        } else if (motionDiscontinuity) {
-            // The view is already invisible, so stale geometry can be reset
-            // immediately without interrupting a visible transition.
-            [self mshf_resetHiddenGeometry];
-        }
+    if (frame->status & MSHFFeatureStatusSilence) {
+        [self mshf_audioDidStop];
         return;
     }
-
-    BOOL becomingActive = self.audioHidden;
-    if (motionDiscontinuity || becomingActive) {
-        [self mshf_resetMotionToBaseline];
-    }
-    BOOL animateFrame = self.storage->hasLastFrame;
-    float gain = isfinite(self.gain) ? self.gain : 0;
-    float sensitivity = isfinite(self.sensitivity) ? self.sensitivity : 1;
-    float limiter = isfinite(self.limiter) ? fabsf(self.limiter) : 0;
-    CGFloat offset = isfinite(self.waveOffset) ? self.waveOffset : 0;
-
-    for (NSInteger index = 0; index < self.numberOfPoints; ++index) {
-        float value = self.audioFeatureMode == MSHFAudioFeatureModeSpectrum
-                          ? -MSHFResampleSpectrum(
-                                frame->spectrum,
-                                MSHF_PROTOCOL_MAX_FEATURE_VALUES, index,
-                                self.numberOfPoints)
-                          : MSHFResampleCompatibilityWaveform(
-                                frame->waveform,
-                                MSHF_PROTOCOL_MAX_FEATURE_VALUES, index,
-                                self.numberOfPoints);
-        value *= gain * sensitivity;
-        if (limiter > 0) {
-            value = MIN(MAX(value, -limiter), limiter);
-        }
-        self.storage->points[index].y = offset + value;
-    }
-    [self mshf_finalizePoints];
-
-    MSHFPointSnapshot *snapshot =
-        &self.storage->history[self.storage->historyWrite];
-    snapshot->timestamp = now;
-    snapshot->valid = YES;
-    memcpy(snapshot->points, self.storage->points,
-           sizeof(CGPoint) * MSHFMaximumPoints);
-    self.storage->historyWrite =
-        (self.storage->historyWrite + 1) % MSHFHistoryCapacity;
-    self.storage->historyCount =
-        MIN(self.storage->historyCount + 1, MSHFHistoryCapacity);
-    self.storage->hasLastFrame = YES;
-
-    if (becomingActive) {
+    // The waves were on their way to the last target until this audio arrived,
+    // which wasn't necessarily when the display asked for a frame.
+    [self mshf_advanceTo:arrival];
+    [self mshf_setPointsFromFrame:frame];
+    if (_audioHidden) {
         [self mshf_setAudioHidden:NO animated:YES];
     }
-    self.dirty = YES;
-    self.animateAudioRedraw = animateFrame;
-    [[MSHFAudioHub sharedHub] setViewsNeedDisplay];
 }
 
-- (void)mshf_resetAudioState {
-    if (![NSThread isMainThread]) {
-        __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-          [weakSelf mshf_resetAudioState];
-        });
+- (void)mshf_receivePreviewAtTime:(CFTimeInterval)time {
+    MSHFFeatureFrame frame = {.presentFeatureMask = MSHFFeatureMaskAll};
+    MSHFFillPreviewFrame(&frame, time);
+    [self mshf_receiveFrame:&frame time:_heightsTime];
+}
+
+- (BOOL)mshf_drawAtTime:(CFTimeInterval)time {
+    if (_audioHidden) {
+        return NO;
+    }
+    [self mshf_advanceTo:time];
+    MSHFHeights *entry = &_history[_historyWrite];
+    entry->time = _motionTime;
+    memcpy(entry->y, _heights, sizeof(_heights));
+    _historyWrite = (_historyWrite + 1) % MSHFHistoryCapacity;
+    _historyCount = MIN(_historyCount + 1, MSHFHistoryCapacity);
+
+    [self mshf_updateReach];
+    [self redraw];
+    _ignoresDeadband = NO;
+
+    if (![self mshf_isAtTarget]) {
+        _lastMovement = _motionTime;
+    }
+    if (self.mshf_isPreviewing) {
+        return YES;
+    }
+    // The trails rest later than the points they follow.
+    return _motionTime - _lastMovement <= MSHFTrailAges[MSHFTrailOld] + 0.1;
+}
+
+/// Writes the heights the points had `age` seconds of motion ago: the baseline if
+/// they hadn't begun to move.
+- (void)mshf_copyHeights:(CGFloat *)heights atAge:(CFTimeInterval)age {
+    const CFTimeInterval target = _motionTime - age;
+    const MSHFHeights *after = NULL;
+    for (NSUInteger back = 1; back <= _historyCount; ++back) {
+        const MSHFHeights *entry =
+            &_history[(_historyWrite + MSHFHistoryCapacity - back) %
+                      MSHFHistoryCapacity];
+        if (entry->time > target) {
+            after = entry;
+            continue;
+        }
+        const CGFloat fraction =
+            after ? (target - entry->time) / (after->time - entry->time) : 0;
+        for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+            heights[index] =
+                after ? entry->y[index] +
+                            (after->y[index] - entry->y[index]) * fraction
+                      : entry->y[index];
+        }
         return;
     }
-    self.lastStreamEpoch = 0;
-    self.lastFeatureTimestamp = 0;
-    self.lastRenderTimestamp = 0;
-    [self mshf_setAudioHidden:YES animated:NO];
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        heights[index] = _waveOffset;
+    }
 }
 
-/**
- Returns fixed storage representing the requested timestamped trail age.
-
- Threading: Main queue only. The pointer remains valid until the next history
- query or renderer reset and must not be retained by a renderer.
- */
-- (const CGPoint *)mshf_pointsAtHistoryAge:(CFTimeInterval)age {
-    if (age <= 0 || self.storage->historyCount == 0) {
-        return self.storage->points;
+- (const CGFloat *)mshf_movedHeightsOfTrail:(MSHFTrail)trail {
+    CGFloat heights[MSHFMaximumPoints];
+    [self mshf_copyHeights:heights atAge:MSHFTrailAges[trail]];
+    CGFloat *drawn = _drawnHeights[trail];
+    CGFloat movement = _hasDrawn[trail] && !_ignoresDeadband ? 0 : CGFLOAT_MAX;
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        movement = MAX(movement, fabs(heights[index] - drawn[index]));
     }
-    CFTimeInterval target = CACurrentMediaTime() - age;
-    MSHFPointSnapshot *before = NULL;
-    MSHFPointSnapshot *after = NULL;
-    // History is chronological around historyWrite. Walking backward lets us
-    // stop as soon as the target interval is bracketed.
-    for (NSUInteger ageIndex = 0; ageIndex < self.storage->historyCount;
-         ++ageIndex) {
-        NSUInteger index =
-            (self.storage->historyWrite + MSHFHistoryCapacity - 1 - ageIndex) %
-            MSHFHistoryCapacity;
-        MSHFPointSnapshot *snapshot = &self.storage->history[index];
-        if (!snapshot->valid) {
-            continue;
-        }
-        if (snapshot->timestamp >= target) {
-            after = snapshot;
-            continue;
-        }
-        before = snapshot;
-        break;
+    if (movement < MSHFDeadband) {
+        return NULL;
     }
-
-    CGPoint *output = age < 0.375 ? self.storage->history250
-                                  : self.storage->history500;
-    if (!before) {
-        for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
-            output[index] = CGPointMake(self.storage->points[index].x,
-                                        self.waveOffset);
-        }
-        return output;
-    }
-    if (!after || after == before || after->timestamp <= before->timestamp) {
-        memcpy(output, before->points,
-               sizeof(CGPoint) * MSHFMaximumPoints);
-        return output;
-    }
-
-    CGFloat fraction = (CGFloat)((target - before->timestamp) /
-                                 (after->timestamp - before->timestamp));
-    fraction = MIN(MAX(fraction, 0), 1);
-    for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
-        output[index].x = before->points[index].x +
-                          (after->points[index].x - before->points[index].x) *
-                              fraction;
-        output[index].y = before->points[index].y +
-                          (after->points[index].y - before->points[index].y) *
-                              fraction;
-    }
-    return output;
+    _hasDrawn[trail] = YES;
+    memcpy(drawn, heights, _numberOfPoints * sizeof(CGFloat));
+    return drawn;
 }
 
-- (const CGPoint *)mshfPoints250 {
-    return [self mshf_pointsAtHistoryAge:0.25];
+- (CGPathRef)mshf_pathForHeights:(const CGFloat *)heights {
+    CGPoint points[MSHFMaximumPoints];
+    for (NSInteger index = 0; index < _numberOfPoints; ++index) {
+        points[index] = CGPointMake(_points[index].x, heights[index]);
+    }
+    return [self mshf_pathForPoints:points];
 }
 
-- (const CGPoint *)mshfPoints500 {
-    return [self mshf_pointsAtHistoryAge:0.50];
+- (void)mshf_redrawAllTrails {
+    _ignoresDeadband = YES;
+}
+
+- (void)mshf_updateLayer:(CAShapeLayer *)layer trail:(MSHFTrail)trail {
+    const CGFloat *heights = [self mshf_movedHeightsOfTrail:trail];
+    if (heights) {
+        layer.path = [self mshf_pathForHeights:heights];
+    }
+}
+
+#pragma mark - Renderers
+
+- (CGFloat)mshf_stiffness {
+    return 32;
+}
+
+- (CGPathRef)mshf_pathForPoints:(const CGPoint *)points {
+    return (CGPathRef)CFAutorelease(CGPathCreateMutable());
 }
 
 - (void)mshf_finalizePoints {
-}
-
-- (void)mshf_markDirty {
-    self.dirty = YES;
-    self.animateAudioRedraw = NO;
-    if (self.registeredWithHub) {
-        [[MSHFAudioHub sharedHub] setViewsNeedDisplay];
-    }
-}
-
-- (BOOL)mshf_renderIfNeededAtTimestamp:(CFTimeInterval)timestamp {
-    if (!self.dirty) {
-        return NO;
-    }
-    CFTimeInterval interval = 1.0 / MAX(self.preferredFramesPerSecond, 5);
-    if (self.lastRenderTimestamp > 0 &&
-        timestamp - self.lastRenderTimestamp < interval) {
-        return YES;
-    }
-    self.lastRenderTimestamp = timestamp;
-    self.dirty = NO;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    [self redraw];
-    [CATransaction commit];
-    self.animateAudioRedraw = NO;
-    return self.dirty;
-}
-
-- (CFTimeInterval)mshf_motionDuration {
-    return 0.15;
-}
-
-- (CAMediaTimingFunction *)mshf_motionTimingFunction {
-    return MSHFDefaultMotionTimingFunction();
-}
-
-- (void)mshf_setPath:(CGPathRef)path
-             forLayer:(CAShapeLayer *)layer
-         animationKey:(NSString *)animationKey {
-    CGPathRef presentationPath =
-        self.animateAudioRedraw
-            ? ((CAShapeLayer *)layer.presentationLayer).path
-            : NULL;
-    CGPathRef sourcePath = presentationPath ?: layer.path;
-    CGPathRef visiblePath = sourcePath ? CGPathCreateCopy(sourcePath) : NULL;
-    layer.path = path;
-    if (!self.animateAudioRedraw || !visiblePath || !path) {
-        [layer removeAnimationForKey:animationKey];
-        if (visiblePath) {
-            CGPathRelease(visiblePath);
-        }
-        return;
-    }
-    CABasicAnimation *animation = [CABasicAnimation animationWithKeyPath:@"path"];
-    animation.fromValue = (__bridge id)visiblePath;
-    animation.toValue = (__bridge id)path;
-    animation.duration = [self mshf_motionDuration];
-    animation.timingFunction = [self mshf_motionTimingFunction];
-    [layer addAnimation:animation forKey:animationKey];
-    CGPathRelease(visiblePath);
 }
 
 - (void)initializeWaveLayers {

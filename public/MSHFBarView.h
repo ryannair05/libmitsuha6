@@ -2,15 +2,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Renders all bars in one shape layer per active color.
-@interface MSHFBarView : MSHFView {
-    CAShapeLayer * _Nullable redBars;
-    CAShapeLayer * _Nullable greenBars;
-    CAShapeLayer * _Nullable blueBars;
-}
+/// Renders every bar as a plain layer, so that nothing has to be rasterized.
+@interface MSHFBarView : MSHFView
 
 /**
- Creates a batched bar renderer.
+ Creates a layer-backed bar renderer.
 
  - Parameters:
    - frame: View-local rendering rectangle in points.

@@ -1,44 +1,128 @@
 import UIKit
 
+private let extendedSRGBColorSpace = CGColorSpace(name: CGColorSpace.extendedSRGB)!
+
+/// Exact Porter-Duff source-over composite of `top` over `bottom` in extended sRGB, so
+/// one static layer below the wavy strip matches the two overlapping fills (including P3).
+private func compositeOver(_ top: CGColor?, _ bottom: CGColor?) -> CGColor? {
+    guard let top else { return bottom }
+    guard let bottom else { return top }
+    guard
+        let t = top.converted(to: extendedSRGBColorSpace, intent: .defaultIntent, options: nil),
+        let b = bottom.converted(to: extendedSRGBColorSpace, intent: .defaultIntent, options: nil),
+        let tc = t.components, tc.count >= 4,
+        let bc = b.components, bc.count >= 4
+    else {
+        return top
+    }
+    let a1 = tc[3]
+    let a2 = bc[3]
+    let invA1 = 1 - a1
+    let aOut = a1 + a2 * invA1
+    guard aOut > 0.0001 else {
+        return CGColor(colorSpace: extendedSRGBColorSpace, components: [0, 0, 0, 0])
+    }
+    let r = (tc[0] * a1 + bc[0] * a2 * invA1) / aOut
+    let g = (tc[1] * a1 + bc[1] * a2 * invA1) / aOut
+    let bl = (tc[2] * a1 + bc[2] * a2 * invA1) / aOut
+    return CGColor(colorSpace: extendedSRGBColorSpace, components: [r, g, bl, aOut])
+}
+
 /// Filled curved waveform renderer with optional timestamped trailing waves.
+///
+/// Only the wavy strip down to `stripBottom` is rasterized by shape layers.
+/// Everything below `stripBottom` is a static solid layer so Core Animation
+/// never re-rasterizes it or invalidates backdrop blurs beneath it.
 final public class MSHFJelloView: MSHFView {
 
     private let waveLayer = CAShapeLayer()
     private let subwaveLayer = CAShapeLayer()
     private var subSubwaveLayer: CAShapeLayer?
+    private let baseLayer = CALayer()
+    private var subBaseLayer: CALayer?
+    private var subSubBaseLayer: CALayer?
+    private var stripBottom: CGFloat = 0
 
     override public func initializeWaveLayers() {
         layer.sublayers = nil
         subSubwaveLayer = nil
+        subBaseLayer = nil
+        subSubBaseLayer = nil
 
-        waveLayer.frame = bounds
-        subwaveLayer.frame = bounds
         waveLayer.contentsScale = contentScaleFactor
         subwaveLayer.contentsScale = contentScaleFactor
         waveLayer.zPosition = 0
         subwaveLayer.zPosition = -1
+        waveLayer.fillColor = waveColor
+        subwaveLayer.fillColor = subwaveColor
         waveLayer.compositingFilter = siriEnabled ? "screenBlendMode" : nil
         subwaveLayer.compositingFilter = siriEnabled ? "screenBlendMode" : nil
+
+        baseLayer.zPosition = siriEnabled ? 0 : -2
+        baseLayer.compositingFilter = siriEnabled ? "screenBlendMode" : nil
+
+        layer.addSublayer(baseLayer)
         layer.addSublayer(waveLayer)
         layer.addSublayer(subwaveLayer)
 
         if siriEnabled {
             let thirdLayer = CAShapeLayer()
-            thirdLayer.frame = bounds
             thirdLayer.contentsScale = contentScaleFactor
             thirdLayer.zPosition = -2
+            thirdLayer.fillColor = subSubwaveColor
             thirdLayer.compositingFilter = "screenBlendMode"
             layer.addSublayer(thirdLayer)
             subSubwaveLayer = thirdLayer
+
+            let secondBase = CALayer()
+            secondBase.zPosition = -1
+            secondBase.compositingFilter = "screenBlendMode"
+            layer.addSublayer(secondBase)
+            subBaseLayer = secondBase
+
+            let thirdBase = CALayer()
+            thirdBase.zPosition = -2
+            thirdBase.compositingFilter = "screenBlendMode"
+            layer.addSublayer(thirdBase)
+            subSubBaseLayer = thirdBase
         }
+        applyBaseColors()
         resetWaveLayers()
     }
 
+    private func updateStripGeometry() {
+        let w = bounds.width
+        stripBottom = mshf_reach
+
+        let stripFrame = CGRect(x: 0, y: 0, width: w, height: max(stripBottom, 1))
+        waveLayer.frame = stripFrame
+        subwaveLayer.frame = stripFrame
+        subSubwaveLayer?.frame = stripFrame
+
+        let baseHeight = max(bounds.height - stripBottom, 0)
+        let baseFrame = CGRect(x: 0, y: stripBottom, width: w, height: baseHeight)
+        let hideBase = baseHeight <= 0
+        baseLayer.frame = baseFrame
+        baseLayer.isHidden = hideBase
+        subBaseLayer?.frame = baseFrame
+        subBaseLayer?.isHidden = hideBase
+        subSubBaseLayer?.frame = baseFrame
+        subSubBaseLayer?.isHidden = hideBase
+    }
+
+    private func applyBaseColors() {
+        if subBaseLayer != nil {
+            baseLayer.backgroundColor = waveColor
+            subBaseLayer?.backgroundColor = subwaveColor
+            subSubBaseLayer?.backgroundColor = subSubwaveColor
+        } else {
+            baseLayer.backgroundColor = compositeOver(waveColor, subwaveColor)
+        }
+    }
+
     override public func resetWaveLayers() {
-        waveLayer.frame = bounds
-        subwaveLayer.frame = bounds
-        subSubwaveLayer?.frame = bounds
-        let path = createPath(points: points)
+        updateStripGeometry()
+        let path = mshf_path(forPoints: points)
         waveLayer.path = path
         subwaveLayer.path = path
         subSubwaveLayer?.path = path
@@ -51,6 +135,10 @@ final public class MSHFJelloView: MSHFView {
         waveLayer.compositingFilter = nil
         subwaveLayer.compositingFilter = nil
         subSubwaveLayer?.compositingFilter = nil
+        baseLayer.compositingFilter = nil
+        subBaseLayer?.compositingFilter = nil
+        subSubBaseLayer?.compositingFilter = nil
+        applyBaseColors()
     }
 
     @objc override public func updateWave(_ waveColor: CGColor, subwaveColor: CGColor, subSubwaveColor: CGColor) {
@@ -61,17 +149,22 @@ final public class MSHFJelloView: MSHFView {
         waveLayer.compositingFilter = "screenBlendMode"
         subwaveLayer.compositingFilter = "screenBlendMode"
         subSubwaveLayer?.compositingFilter = "screenBlendMode"
+        baseLayer.compositingFilter = "screenBlendMode"
+        subBaseLayer?.compositingFilter = "screenBlendMode"
+        subSubBaseLayer?.compositingFilter = "screenBlendMode"
+        applyBaseColors()
     }
 
     override public func redraw() {
-        mshf_setPath(createPath(points: points), for: waveLayer,
-                     animationKey: "mshf.path")
-        mshf_setPath(createPath(points: mshfPoints250), for: subwaveLayer,
-                     animationKey: "mshf.path")
+        if stripBottom != mshf_reach {
+            updateStripGeometry()
+            // Every trail's path has to reach the new bottom.
+            mshf_redrawAllTrails()
+        }
+        mshf_update(waveLayer, trail: .now)
+        mshf_update(subwaveLayer, trail: .recent)
         if let subSubwaveLayer {
-            mshf_setPath(createPath(points: mshfPoints500),
-                         for: subSubwaveLayer,
-                         animationKey: "mshf.path")
+            mshf_update(subSubwaveLayer, trail: .old)
         }
     }
 
@@ -80,36 +173,14 @@ final public class MSHFJelloView: MSHFView {
         points[numberOfPoints - 1] = CGPoint(x: bounds.width, y: waveOffset)
     }
 
-    private func midPoint(_ p1: CGPoint, _ p2: CGPoint) -> CGPoint {
-        CGPoint(x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2)
-    }
-
-    private func controlPoint(_ p1: CGPoint, _ p2: CGPoint) -> CGPoint {
-        var control = midPoint(p1, p2)
-        let delta = abs(p2.y - control.y)
-        if p1.y < p2.y {
-            control.y += delta
-        } else if p1.y > p2.y {
-            control.y -= delta
-        }
-        return control
-    }
-
-    private func createPath(points source: UnsafePointer<CGPoint>) -> CGPath {
+    override public func mshf_path(forPoints source: UnsafePointer<CGPoint>) -> CGPath {
+        let bottom = stripBottom
         let path = CGMutablePath()
-        path.move(to: CGPoint(x: 0, y: bounds.height))
-        var p1 = source[0]
-        path.addLine(to: p1)
-        if numberOfPoints > 1 {
-            for index in 1..<numberOfPoints {
-                let p2 = source[index]
-                let middle = midPoint(p1, p2)
-                path.addQuadCurve(to: middle, control: controlPoint(middle, p1))
-                path.addQuadCurve(to: p2, control: controlPoint(middle, p2))
-                p1 = p2
-            }
-        }
-        path.addLine(to: CGPoint(x: bounds.width, y: bounds.height))
+        path.move(to: CGPoint(x: 0, y: bottom))
+        path.addLine(to: source[0])
+        path.addWave(through: source, count: numberOfPoints)
+        path.addLine(to: CGPoint(x: bounds.width, y: bottom))
+        path.closeSubpath()
         return path
     }
 }

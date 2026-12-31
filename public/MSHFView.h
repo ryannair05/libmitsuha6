@@ -20,7 +20,8 @@ typedef NS_ENUM(NSUInteger, MSHFAudioFeatureMode) {
 
 /// Selects the feature array that drives the view. Changes apply live on main.
 @property(nonatomic) MSHFAudioFeatureMode audioFeatureMode;
-/// Requested feature/presentation cadence in hertz, clamped to 5...60.
+/// How often the wave is redrawn per second, clamped to 5...60 and raised to a
+/// rate that every display shows evenly: 5, 6, 7.5, 8.6, 10, 12, 15, 20, 30 or 60.
 @property(nonatomic) NSInteger preferredFramesPerSecond;
 /**
  Keeps source discovery warm for ten seconds after the last view stops.
@@ -38,7 +39,7 @@ typedef NS_ENUM(NSUInteger, MSHFAudioFeatureMode) {
 @property(nonatomic) float limiter;
 /// Baseline Y coordinate in view-local points. Changes reset motion/history.
 @property(nonatomic) CGFloat waveOffset;
-/// Secondary finite appearance multiplier retained for compatibility.
+/// Multiplies `gain`.
 @property(nonatomic) CGFloat sensitivity;
 /// Enables 0/250/500 ms three-color trails; changing it recreates layers.
 @property(nonatomic) BOOL siriEnabled;
@@ -72,6 +73,26 @@ typedef NS_ENUM(NSUInteger, MSHFAudioFeatureMode) {
  - SeeAlso: ``start``
  */
 - (void)stop;
+
+/**
+ Stops receiving frames but leaves the current shape in place.
+
+ For a host that is covered, by a blur for instance, but not gone. ``start`` goes
+ on from that shape and ``stop`` fades it out.
+
+ - Important: Call from the main thread.
+ */
+- (void)pause;
+
+/**
+ Draws a made-up signal that resembles music, as for a settings page.
+
+ It needs no audio and no server. It runs while the view is in a window, until
+ ``stop``, and starts again by itself when the view returns to one.
+
+ - Important: Call from the main thread.
+ */
+- (void)startPreview;
 
 /** Updates two colors live without resetting geometry motion. */
 - (void)updateWaveColor:(CGColorRef)waveColor

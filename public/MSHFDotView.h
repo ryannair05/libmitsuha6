@@ -2,15 +2,11 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Renders all dots in one shape layer per active color.
-@interface MSHFDotView : MSHFView {
-    CAShapeLayer * _Nullable redDots;
-    CAShapeLayer * _Nullable greenDots;
-    CAShapeLayer * _Nullable blueDots;
-}
+/// Renders every dot as a plain layer, so that nothing has to be rasterized.
+@interface MSHFDotView : MSHFView
 
 /**
- Creates a batched dot renderer.
+ Creates a layer-backed dot renderer.
 
  - Parameters:
    - frame: View-local rendering rectangle in points.

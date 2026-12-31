@@ -1,10 +1,20 @@
 #import "public/MSHFDotView.h"
 #import "MSHFViewInternal.h"
 
+@interface MSHFDotView () {
+    CALayer *_dots[MSHFTrailCount][MSHFMaximumPoints];
+    /// The first dot's center, and the distance to the next.
+    CGFloat _firstX;
+    CGFloat _step;
+    NSInteger _activeTrailCount;
+    NSInteger _activeDotCount;
+}
+@end
+
 @implementation MSHFDotView
 
-- (CFTimeInterval)mshf_motionDuration {
-    return 0.25;
+- (CGFloat)mshf_stiffness {
+    return 14;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame barSpacing:(CGFloat)barSpacing {
@@ -15,52 +25,82 @@
     return self;
 }
 
-- (void)initializeWaveLayers {
-    self.layer.sublayers = nil;
-    redDots = [CAShapeLayer layer];
-    redDots.fillColor = self.waveColor;
-    redDots.frame = self.bounds;
-    redDots.contentsScale = self.contentScaleFactor;
-    redDots.zPosition = 0;
-    [self.layer addSublayer:redDots];
-
-    if (self.siriEnabled) {
-        greenDots = [CAShapeLayer layer];
-        blueDots = [CAShapeLayer layer];
-        greenDots.fillColor = self.subwaveColor;
-        blueDots.fillColor = self.subSubwaveColor;
-        greenDots.frame = self.bounds;
-        blueDots.frame = self.bounds;
-        greenDots.contentsScale = self.contentScaleFactor;
-        blueDots.contentsScale = self.contentScaleFactor;
-        greenDots.zPosition = -1;
-        blueDots.zPosition = -2;
-        redDots.compositingFilter = @"screenBlendMode";
-        greenDots.compositingFilter = @"screenBlendMode";
-        blueDots.compositingFilter = @"screenBlendMode";
-        [self.layer addSublayer:greenDots];
-        [self.layer addSublayer:blueDots];
-    } else {
-        redDots.compositingFilter = nil;
-        greenDots = nil;
-        blueDots = nil;
+- (void)mshf_rebuildDotsIfNeeded {
+    const NSInteger trails = self.siriEnabled ? MSHFTrailCount : 1;
+    const NSInteger count = self.numberOfPoints;
+    if (_activeTrailCount == trails && _activeDotCount == count) {
+        return;
     }
+    self.layer.sublayers = nil;
+    for (NSInteger trail = 0; trail < MSHFTrailCount; ++trail) {
+        for (NSInteger index = 0; index < MSHFMaximumPoints; ++index) {
+            CALayer *dot = trail < trails && index < count ? [CALayer layer] : nil;
+            dot.zPosition = -(CGFloat)trail;
+            if (dot) {
+                [self.layer addSublayer:dot];
+            }
+            _dots[trail][index] = dot;
+        }
+    }
+    _activeTrailCount = trails;
+    _activeDotCount = count;
+    [self mshf_applyTrailColorsWithFilter:self.siriEnabled ? @"screenBlendMode"
+                                                           : nil];
+}
+
+- (void)mshf_layoutDotSizes {
+    const CGFloat step =
+        (CGRectGetWidth(self.bounds) - self.barSpacing) / _activeDotCount;
+    const CGFloat diameter = MAX(step - self.barSpacing, 1);
+    _step = MAX(step, 1);
+    _firstX = self.barSpacing + diameter / 2;
+    for (NSInteger trail = 0; trail < _activeTrailCount; ++trail) {
+        for (NSInteger index = 0; index < _activeDotCount; ++index) {
+            CALayer *dot = _dots[trail][index];
+            dot.bounds = CGRectMake(0, 0, diameter, diameter);
+            dot.cornerRadius = diameter / 2;
+        }
+    }
+}
+
+/// Moves one trail's dots.
+- (void)mshf_applyHeights:(const CGFloat *)heights toTrail:(NSInteger)trail {
+    for (NSInteger index = 0; index < _activeDotCount; ++index) {
+        _dots[trail][index].position =
+            CGPointMake(_firstX + index * _step, heights[index]);
+    }
+}
+
+- (void)initializeWaveLayers {
+    _activeTrailCount = 0;
     [self resetWaveLayers];
 }
 
 - (void)resetWaveLayers {
-    CGPathRef baseline = [self mshf_copyPathForPoints:self.points];
-    redDots.frame = self.bounds;
-    redDots.path = baseline;
-    if (greenDots) {
-        greenDots.frame = self.bounds;
-        greenDots.path = baseline;
+    [self mshf_rebuildDotsIfNeeded];
+    [self mshf_layoutDotSizes];
+    CGFloat baseline[MSHFMaximumPoints];
+    for (NSInteger index = 0; index < _activeDotCount; ++index) {
+        baseline[index] = self.points[index].y;
     }
-    if (blueDots) {
-        blueDots.frame = self.bounds;
-        blueDots.path = baseline;
+    for (NSInteger trail = 0; trail < _activeTrailCount; ++trail) {
+        [self mshf_applyHeights:baseline toTrail:trail];
     }
-    CGPathRelease(baseline);
+}
+
+- (void)mshf_applyTrailColorsWithFilter:(nullable id)filter {
+    CGColorRef colors[MSHFTrailCount] = {
+        self.waveColor,
+        self.subwaveColor,
+        self.subSubwaveColor,
+    };
+    for (NSInteger trail = 0; trail < _activeTrailCount; ++trail) {
+        for (NSInteger index = 0; index < _activeDotCount; ++index) {
+            CALayer *dot = _dots[trail][index];
+            dot.backgroundColor = colors[trail];
+            dot.compositingFilter = filter;
+        }
+    }
 }
 
 - (void)updateWaveColor:(CGColorRef)waveColor
@@ -68,15 +108,7 @@
     [super updateWaveColor:waveColor
               subwaveColor:subwaveColor
            subSubwaveColor:subwaveColor];
-    redDots.fillColor = waveColor;
-    greenDots.fillColor = subwaveColor;
-    blueDots.fillColor = subwaveColor;
-    redDots.hidden = NO;
-    greenDots.hidden = NO;
-    blueDots.hidden = NO;
-    redDots.compositingFilter = nil;
-    greenDots.compositingFilter = nil;
-    blueDots.compositingFilter = nil;
+    [self mshf_applyTrailColorsWithFilter:nil];
 }
 
 - (void)updateWaveColor:(CGColorRef)waveColor
@@ -85,46 +117,15 @@
     [super updateWaveColor:waveColor
               subwaveColor:subwaveColor
            subSubwaveColor:subSubwaveColor];
-    redDots.fillColor = waveColor;
-    greenDots.fillColor = subwaveColor;
-    blueDots.fillColor = subSubwaveColor;
-    redDots.hidden = NO;
-    greenDots.hidden = NO;
-    blueDots.hidden = NO;
-    redDots.compositingFilter = @"screenBlendMode";
-    greenDots.compositingFilter = @"screenBlendMode";
-    blueDots.compositingFilter = @"screenBlendMode";
-}
-
-- (CGPathRef)mshf_copyPathForPoints:(const CGPoint *)points {
-    CGFloat step = (CGRectGetWidth(self.bounds) - self.barSpacing) /
-                   (CGFloat)self.numberOfPoints;
-    CGFloat diameter = MAX(step - self.barSpacing, 1);
-    step = MAX(step, 1);
-    CGMutablePathRef path = CGPathCreateMutable();
-    for (NSInteger index = 0; index < self.numberOfPoints; ++index) {
-        CGFloat y = isfinite(points[index].y) ? points[index].y : self.waveOffset;
-        CGFloat originX = index * step + self.barSpacing;
-        CGRect ellipse = CGRectMake(originX, y - diameter / 2,
-                                    diameter, diameter);
-        CGPathAddEllipseInRect(path, NULL, ellipse);
-    }
-    return path;
+    [self mshf_applyTrailColorsWithFilter:@"screenBlendMode"];
 }
 
 - (void)redraw {
-    CGPathRef path = [self mshf_copyPathForPoints:self.points];
-    [self mshf_setPath:path forLayer:redDots animationKey:@"mshf.path"];
-    CGPathRelease(path);
-    if (self.siriEnabled) {
-        path = [self mshf_copyPathForPoints:
-                         [self mshf_pointsAtHistoryAge:0.25]];
-        [self mshf_setPath:path forLayer:greenDots animationKey:@"mshf.path"];
-        CGPathRelease(path);
-        path = [self mshf_copyPathForPoints:
-                         [self mshf_pointsAtHistoryAge:0.50]];
-        [self mshf_setPath:path forLayer:blueDots animationKey:@"mshf.path"];
-        CGPathRelease(path);
+    for (NSInteger trail = 0; trail < _activeTrailCount; ++trail) {
+        const CGFloat *heights = [self mshf_movedHeightsOfTrail:(MSHFTrail)trail];
+        if (heights) {
+            [self mshf_applyHeights:heights toTrail:trail];
+        }
     }
 }
 

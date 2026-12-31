@@ -4,9 +4,9 @@ Create audio-reactive visualizer views backed by AudioSnapshotServer2.
 
 ## Overview
 
-The library shares one loopback receiver and one display link per UI process.
+The library shares one receiver per UI process.
 Each running ``MSHFView`` requests waveform or spectrum features, while audio
-capture and analysis remain inside `mediaserverd`. Views are held weakly and
+capture and analysis remain inside AudioSnapshotServer2. Views are held weakly and
 all view, layer, history, and configuration updates occur on the main thread.
 
 ## Topics
@@ -15,6 +15,11 @@ all view, layer, history, and configuration updates occur on the main thread.
 
 - ``MSHFConfig``
 - ``MSHFView``
+
+### Artwork colors
+
+- ``MSHFAverageColorOfImage``
+- ``MSHFAverageColorOfImageData``
 
 ### Rendering styles
 
@@ -35,4 +40,3 @@ all view, layer, history, and configuration updates occur on the main thread.
 - <doc:ThreadingAndRealTimeSafety>
 - <doc:AudioFeatureProtocol>
 - <doc:Configuration>
-- <doc:MigrationAndCompatibility>

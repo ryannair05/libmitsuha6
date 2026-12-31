@@ -1,3 +1,4 @@
+#import "MSHFArtwork.h"
 #import "MSHFBarView.h"
 #import "MSHFDotView.h"
 #import "MSHFJelloView.h"
@@ -26,6 +27,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// The most recently created view. The configuration retains this view.
 @property(nonatomic, strong, readonly, nullable) MSHFView *view;
+/// The color of what is playing, for color mode 0. Until there is one, and in every
+/// other mode, the waves have the configured color. Applies live, also to views that
+/// are created later. See MSHFArtwork.h for getting it from a picture.
+@property(nonatomic, strong, nullable) UIColor *artworkColor;
 
 /**
  Builds a configuration from an already-loaded property-list dictionary.
@@ -42,12 +47,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithAppName:(NSString *)name;
 
 /**
- Updates dynamic colors from artwork. Pass `nil` to restore configured color.
-
- - Important: Call from the main thread.
- */
-- (void)colorizeView:(nullable UIImage *)image;
-/**
  Creates and retains the renderer selected by `style`.
 
  - Parameter frame: The view-local rendering rectangle, measured in points.
@@ -57,7 +56,7 @@ NS_ASSUME_NONNULL_BEGIN
    configuration's previous view; the host remains responsible for removing
    that old view and deactivating its constraints.
  */
-- (nullable MSHFView *)initializeViewWithFrame:(CGRect)frame;
+- (MSHFView *)initializeViewWithFrame:(CGRect)frame;
 
 /**
  Reloads preferences and applies supported live settings to the current view.

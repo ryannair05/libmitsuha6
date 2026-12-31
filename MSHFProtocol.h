@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <float.h>
+#include <dispatch/dispatch.h>
+#include <assert.h>
 
 #define MSHF_PROTOCOL_PORT 44333
 #define MSHF_PROTOCOL_HEADER_SIZE 32
@@ -13,8 +15,10 @@
 #define MSHF_PROTOCOL_FEATURE_PREFIX_SIZE 28
 #define MSHF_PROTOCOL_MAX_FEATURE_VALUES 64
 #define MSHF_PROTOCOL_SUBSCRIBE_PAYLOAD_SIZE 8
+/// While nothing is audible, a frame that says so comes this often. A client that
+/// gets none for clearly longer has lost the server.
+#define MSHF_PROTOCOL_SILENCE_INTERVAL_NS UINT64_C(2000000000)
 
-#if defined(__cplusplus)
 static_assert(MSHF_PROTOCOL_HEADER_SIZE ==
                   4 + sizeof(uint16_t) + sizeof(uint16_t) +
                       3 * sizeof(uint64_t),
@@ -26,19 +30,6 @@ static_assert(MSHF_PROTOCOL_FEATURE_PREFIX_SIZE +
 static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24 &&
                   FLT_MAX_EXP == 128,
               "MSH2 requires four-byte IEEE-style float values");
-#else
-_Static_assert(MSHF_PROTOCOL_HEADER_SIZE ==
-                   4 + sizeof(uint16_t) + sizeof(uint16_t) +
-                       3 * sizeof(uint64_t),
-               "MSH2 header size must match its encoded fields");
-_Static_assert(MSHF_PROTOCOL_FEATURE_PREFIX_SIZE +
-                       2 * MSHF_PROTOCOL_MAX_FEATURE_VALUES * sizeof(float) <=
-                   MSHF_PROTOCOL_MAX_PACKET_SIZE - MSHF_PROTOCOL_HEADER_SIZE,
-               "Combined feature payload must fit in one MSH2 packet");
-_Static_assert(sizeof(float) == 4 && FLT_RADIX == 2 && FLT_MANT_DIG == 24 &&
-                   FLT_MAX_EXP == 128,
-               "MSH2 requires four-byte IEEE-style float values");
-#endif
 
 enum MSHFMessageType {
     MSHFMessageTypeSubscribe = 1,
@@ -79,6 +70,9 @@ static inline uint16_t MSHFFeaturePayloadLength(uint32_t mask) {
 
 /// Decoded host-order header. Never overlay this structure on packet bytes.
 /// All integer and floating-point values on the wire are little-endian.
+///
+/// Only the server fills in `serverInstanceID`: a client that sees it change starts
+/// counting sequences again. In requests it means nothing.
 typedef struct {
     uint16_t type;
     uint16_t payloadLength;
@@ -86,6 +80,36 @@ typedef struct {
     uint64_t serverInstanceID;
     uint64_t sequence;
 } MSHFPacketHeader;
+
+/// One analyzed frame, as the server produces it and a client decodes it.
+typedef struct {
+    uint64_t streamEpoch;
+    uint32_t presentFeatureMask;
+    uint32_t status;
+    float sampleRate;
+    float rms;
+    float peak;
+    float waveform[MSHF_PROTOCOL_MAX_FEATURE_VALUES];
+    float spectrum[MSHF_PROTOCOL_MAX_FEATURE_VALUES];
+} MSHFFeatureFrame;
+
+/// In-process delivery. From iOS 18 the server and SpringBoard's client share a
+/// process, where a frame is a function call: no packets, socket or lease.
+///
+/// All functions run on `queue`, which a client's own queue should target.
+typedef void (*MSHFFrameReceiver)(const MSHFFeatureFrame *frame);
+typedef struct {
+    dispatch_queue_t __unsafe_unretained queue;
+    /// Subscribes, or changes what a session is subscribed to.
+    void (*subscribe)(uint64_t sessionID, uint32_t featureMask,
+                      uint16_t featureRate, uint16_t graceSeconds,
+                      MSHFFrameReceiver receiver);
+    void (*unsubscribe)(uint64_t sessionID);
+} MSHFLocalServer;
+
+/// Name of the server's exported `const MSHFLocalServer *(*)(void)`, for dlsym.
+/// The result is null in a process that doesn't host the server.
+#define MSHF_LOCAL_SERVER_SYMBOL "MSHFGetLocalServer"
 
 static inline uint16_t MSHFReadU16(const uint8_t *bytes) {
     return (uint16_t)bytes[0] | ((uint16_t)bytes[1] << 8);
@@ -131,10 +155,20 @@ static inline void MSHFWriteF32(uint8_t *bytes, float value) {
     MSHFWriteU32(bytes, bits);
 }
 
+/// Feature arrays. Both ends are little-endian, as the wire format is.
+static inline void MSHFReadF32Array(const uint8_t *bytes, float *values,
+                                    size_t count) {
+    memcpy(values, bytes, count * sizeof(float));
+}
+
+static inline void MSHFWriteF32Array(uint8_t *bytes, const float *values,
+                                     size_t count) {
+    memcpy(bytes, values, count * sizeof(float));
+}
+
 static inline bool MSHFDecodeHeader(const uint8_t *bytes, size_t length,
                                     MSHFPacketHeader *header) {
-    if (!bytes || !header || length < MSHF_PROTOCOL_HEADER_SIZE ||
-        memcmp(bytes, "MSH2", 4) != 0) {
+    if (length < MSHF_PROTOCOL_HEADER_SIZE || memcmp(bytes, "MSH2", 4) != 0) {
         return false;
     }
 
@@ -148,15 +182,8 @@ static inline bool MSHFDecodeHeader(const uint8_t *bytes, size_t length,
     header->serverInstanceID = MSHFReadU64(cursor);
     cursor += sizeof(uint64_t);
     header->sequence = MSHFReadU64(cursor);
-    cursor += sizeof(uint64_t);
 
-    return cursor == bytes + MSHF_PROTOCOL_HEADER_SIZE &&
-           header->type >= MSHFMessageTypeSubscribe &&
-           header->type <= MSHFMessageTypeFeature &&
-           header->payloadLength <=
-               MSHF_PROTOCOL_MAX_PACKET_SIZE - MSHF_PROTOCOL_HEADER_SIZE &&
-           length == (size_t)MSHF_PROTOCOL_HEADER_SIZE +
-                         header->payloadLength;
+    return length == (size_t)MSHF_PROTOCOL_HEADER_SIZE + header->payloadLength;
 }
 
 static inline void MSHFEncodeHeader(uint8_t *bytes, uint16_t type,
